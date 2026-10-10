@@ -13,6 +13,8 @@ local set_hl = util.set_hl
 local M = {}
 
 local highlights_ready = false
+local termguicolors_warned = false
+
 
 -- ── Theme-derived highlight groups ───────────────────────────────────────────
 
@@ -50,10 +52,15 @@ function M.set_highlights()
 	highlights_ready = true
 end
 
----Ensure the highlight groups have been created at least once.
+---Ensure the highlight groups have been created at least once, and warn once
+---when 'termguicolors' is off (the groups only define GUI colors).
 function M.ensure()
 	if not highlights_ready then
 		M.set_highlights()
+	end
+	if not vim.o.termguicolors and not termguicolors_warned then
+		termguicolors_warned = true
+		util.notify("Chroma needs 'termguicolors' to show colors", "warn")
 	end
 end
 
