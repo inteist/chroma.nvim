@@ -12,6 +12,10 @@ local config = {
 
 local cache ---@type table?
 
+---True after the palette file failed to load: saving would replace the
+---user's data with defaults, so the store keeps changes in memory only.
+local save_disabled = false
+
 local default_data = {
 	version = 1,
 	recents = {},
@@ -34,14 +38,13 @@ local default_data = {
 	},
 }
 
-local function now()
-	return os.time()
-end
+local function now() return os.time() end
 
-local function deepcopy(value)
-	return vim.deepcopy(value)
-end
+local function deepcopy(value) return vim.deepcopy(value) end
 
+---Read and decode the palette file.
+---@return table? data Decoded data, or nil when the file is missing, empty or broken.
+---@return string? err Set when the file exists but cannot be read or decoded.
 local function read_json(path)
 	if vim.uv.fs_stat(path) == nil then
 		return nil
@@ -49,14 +52,18 @@ local function read_json(path)
 
 	local ok, lines = pcall(vim.fn.readfile, path)
 	if not ok then
-		return nil
+		return nil, "Chroma could not read " .. path
 	end
 
-	local ok_decode, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
+	local text = table.concat(lines, "\n")
+	if vim.trim(text) == "" then
+		return nil
+	end
+	local ok_decode, decoded = pcall(vim.json.decode, text)
 	if ok_decode and type(decoded) == "table" then
 		return decoded
 	end
-	return nil
+	return nil, "Chroma could not parse " .. path
 end
 
 local function write_json(path, data)
@@ -79,6 +86,26 @@ local function color_key(entry)
 	return parsed and color.to_hex(parsed, true) or tostring(entry.hex or entry.value or entry[1] or ""):lower()
 end
 
+-- A hand-edited file can hold any JSON type in any field, and JSON `null`
+-- decodes to `vim.NIL`.  These helpers keep only values of the expected type.
+
+---@return table
+local function list_of(value) return type(value) == "table" and value or {} end
+
+---@return string?
+local function text_of(value)
+	if type(value) == "string" then
+		return value
+	end
+	if type(value) == "number" then
+		return tostring(value)
+	end
+	return nil
+end
+
+---@return number
+local function time_of(value) return type(value) == "number" and value or now() end
+
 local function normalize_entry(entry)
 	if type(entry) == "string" then
 		entry = { hex = entry }
@@ -87,16 +114,18 @@ local function normalize_entry(entry)
 		return nil
 	end
 
-	local parsed = color.parse(entry.hex or entry.value or entry[1] or "")
+	-- `parse_input` also accepts hand-edited hex without `#`.
+	local value = entry.hex or entry.value or entry[1]
+	local parsed = type(value) == "string" and color.parse_input(value) or nil
 	if not parsed then
 		return nil
 	end
 
 	return {
 		hex = color.to_hex(parsed, parsed.a < 1),
-		label = entry.label or entry.name,
-		created_at = entry.created_at or now(),
-		used_at = entry.used_at or entry.updated_at or now(),
+		label = text_of(entry.label) or text_of(entry.name),
+		created_at = time_of(entry.created_at),
+		used_at = time_of(entry.used_at or entry.updated_at),
 	}
 end
 
@@ -106,11 +135,11 @@ local function normalize_palette(palette)
 	end
 
 	local normalized = {
-		name = palette.name or "Custom",
+		name = text_of(palette.name) or "Custom",
 		colors = {},
 	}
 
-	for _, entry in ipairs(palette.colors or palette) do
+	for _, entry in ipairs(list_of(palette.colors or palette)) do
 		local item = normalize_entry(entry)
 		if item then
 			normalized.colors[#normalized.colors + 1] = item
@@ -128,14 +157,14 @@ local function normalize_data(data)
 		palettes = {},
 	}
 
-	for _, entry in ipairs(data.recents or {}) do
+	for _, entry in ipairs(list_of(data.recents)) do
 		local item = normalize_entry(entry)
 		if item then
 			normalized.recents[#normalized.recents + 1] = item
 		end
 	end
 
-	for _, palette in ipairs(data.palettes or {}) do
+	for _, palette in ipairs(list_of(data.palettes)) do
 		local item = normalize_palette(palette)
 		if item and #item.colors > 0 then
 			normalized.palettes[#normalized.palettes + 1] = item
@@ -168,41 +197,101 @@ local function remove_duplicate(list, key)
 	end
 end
 
+---Find the list and position of a picker item returned by `items()`.
+---
+---The color key decides the match; the item's index only chooses between
+---entries with the same key.  The list can change after `items()` ran (for
+---example, a copy moves a color to the top of the recents), and a stale
+---index alone would then point at a different color.
+---@param data table
+---@param item table
+---@return table? list
+---@return number? index
+local function locate(data, item)
+	local lists = {}
+	if item.scope == "recent" then
+		lists[1] = data.recents
+	elseif item.scope == "palette" then
+		for _, palette in ipairs(data.palettes) do
+			if palette.name == item.palette then
+				lists[#lists + 1] = palette.colors
+			end
+		end
+	end
+
+	for _, list in ipairs(lists) do
+		local entry = list[item.index]
+		if entry and color_key(entry) == item.key then
+			return list, item.index
+		end
+		for index, candidate in ipairs(list) do
+			if color_key(candidate) == item.key then
+				return list, index
+			end
+		end
+	end
+	return nil, nil
+end
+
 ---Configure the palette store.
 ---@param opts? { path?: string, max_recents?: number }
 function M.setup(opts)
 	config = vim.tbl_deep_extend("force", config, opts or {})
 	cache = nil
+	save_disabled = false
 end
 
 ---Return the palette JSON path used by the store.
 ---@return string
-function M.path()
-	return config.path
-end
+function M.path() return config.path end
 
 ---Load palette data from disk, creating an in-memory default model when needed.
+---
+---When the file exists but cannot be read or decoded, the store copies it to
+---`<path>.bak`, reports the error, and stops saving for this session, so the
+---user's file is never replaced with the defaults.
 ---@return table
 function M.load()
 	if cache then
 		return cache
 	end
-	cache = normalize_data(read_json(config.path) or default_data)
+	local data, err = read_json(config.path)
+	if err then
+		save_disabled = true
+		local backup = config.path .. ".bak"
+		local copied = vim.uv.fs_copyfile(config.path, backup)
+		notify(
+			("%s. Chroma will not save colors in this session. Correct the file and restart Neovim.%s"):format(
+				err,
+				copied and (" A copy is in " .. backup .. ".") or ""
+			),
+			"error"
+		)
+	end
+	cache = normalize_data(data or default_data)
 	return cache
 end
 
 ---Persist the current palette model to disk.
----@return boolean
+---@return boolean saved False when saving is off for this session or failed.
 function M.save()
+	if save_disabled then
+		return false
+	end
 	return write_json(config.path, M.load())
 end
+
+---Parse a color given to the store API.  Strings may leave out the `#`.
+---@param value string|DotconfigColor
+---@return DotconfigColor?
+local function to_color(value) return type(value) == "table" and color.normalize(value) or color.parse_input(value) end
 
 ---Remember a color at the top of the recent list.
 ---@param value string|DotconfigColor
 ---@param label? string
 ---@return table? entry
 function M.add_recent(value, label)
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+	local parsed = to_color(value)
 	if not parsed then
 		return nil
 	end
@@ -238,13 +327,14 @@ end
 ---@param value string|DotconfigColor
 ---@param label? string
 ---@return table? entry
+---@return boolean? saved False when the change could not be written to disk.
 function M.add_to_palette(palette_name, value, label)
 	palette_name = vim.trim(palette_name or "")
 	if palette_name == "" then
 		palette_name = "Custom"
 	end
 
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+	local parsed = to_color(value)
 	if not parsed then
 		return nil
 	end
@@ -259,43 +349,27 @@ function M.add_to_palette(palette_name, value, label)
 	}
 	remove_duplicate(palette.colors, color_key(entry))
 	table.insert(palette.colors, 1, entry)
-	M.save()
-	return entry
+	return entry, M.save()
 end
 
 ---Remove an item returned from `items()`.
 ---@param item table
----@return boolean
+---@return boolean removed
+---@return boolean? saved False when the change could not be written to disk.
 function M.remove(item)
-	local data = M.load()
-	if item.scope == "recent" then
-		for i = #data.recents, 1, -1 do
-			if i == item.index or color_key(data.recents[i]) == item.key then
-				table.remove(data.recents, i)
-				M.save()
-				return true
-			end
-		end
-	elseif item.scope == "palette" then
-		for _, palette in ipairs(data.palettes) do
-			if palette.name == item.palette then
-				for i = #palette.colors, 1, -1 do
-					if i == item.index or color_key(palette.colors[i]) == item.key then
-						table.remove(palette.colors, i)
-						M.save()
-						return true
-					end
-				end
-			end
-		end
+	local list, index = locate(M.load(), item)
+	if not list then
+		return false
 	end
-	return false
+	table.remove(list, index)
+	return true, M.save()
 end
 
 ---Move a palette/recent item to a different palette.
 ---@param item table Picker item returned by `items()`.
 ---@param new_palette string New palette name.
----@return boolean
+---@return boolean moved
+---@return boolean? saved False when the change could not be written to disk.
 function M.move_to_palette(item, new_palette)
 	new_palette = vim.trim(new_palette or "")
 	if new_palette == "" then
@@ -303,38 +377,33 @@ function M.move_to_palette(item, new_palette)
 	end
 
 	local data = M.load()
-	local entry ---@type table?
-
-	if item.scope == "recent" then
-		for i, e in ipairs(data.recents) do
-			if i == item.index or color_key(e) == item.key then
-				entry = table.remove(data.recents, i)
-				break
-			end
-		end
-	elseif item.scope == "palette" then
-		for _, palette in ipairs(data.palettes) do
-			if palette.name == item.palette then
-				for i, e in ipairs(palette.colors) do
-					if i == item.index or color_key(e) == item.key then
-						entry = table.remove(palette.colors, i)
-						break
-					end
-				end
-			end
-		end
-	end
-
-	if not entry then
+	local list, index = locate(data, item)
+	if not list then
 		return false
 	end
 
+	local entry = table.remove(list, index)
 	local dest = find_palette(data, new_palette)
 	entry.used_at = now()
 	remove_duplicate(dest.colors, color_key(entry))
 	table.insert(dest.colors, 1, entry)
 
-	M.save()
+	return true, M.save()
+end
+
+---Set the label of an item in `data` without saving.
+---@param data table
+---@param item table
+---@param label string?
+---@return boolean
+local function set_label(data, item, label)
+	local list, index = locate(data, item)
+	if not list then
+		return false
+	end
+	local clean_label = vim.trim(label or "")
+	list[index].label = clean_label ~= "" and clean_label or nil
+	list[index].used_at = now()
 	return true
 end
 
@@ -344,37 +413,28 @@ end
 ---the palette picker possible without editing the JSON file by hand.
 ---@param item table Picker item returned by `items()`.
 ---@param label string? New display label. Empty string clears the label.
----@return boolean
+---@return boolean renamed
+---@return boolean? saved False when the change could not be written to disk.
 function M.rename(item, label)
-	local data = M.load()
-	local clean_label = vim.trim(label or "")
-	local next_label = clean_label ~= "" and clean_label or nil
+	if not set_label(M.load(), item, label) then
+		return false
+	end
+	return true, M.save()
+end
 
-	if item.scope == "recent" then
-		for i, entry in ipairs(data.recents) do
-			if i == item.index or color_key(entry) == item.key then
-				entry.label = next_label
-				entry.used_at = now()
-				M.save()
-				return true
-			end
-		end
-	elseif item.scope == "palette" then
-		for _, palette in ipairs(data.palettes) do
-			if palette.name == item.palette then
-				for i, entry in ipairs(palette.colors) do
-					if i == item.index or color_key(entry) == item.key then
-						entry.label = next_label
-						entry.used_at = now()
-						M.save()
-						return true
-					end
-				end
-			end
+---Rename several items and write the file once.
+---@param changes { item: table, label: string }[]
+---@return number renamed
+---@return boolean saved False when the changes could not be written to disk.
+function M.rename_many(changes)
+	local data = M.load()
+	local renamed = 0
+	for _, change in ipairs(changes) do
+		if set_label(data, change.item, change.label) then
+			renamed = renamed + 1
 		end
 	end
-
-	return false
+	return renamed, renamed == 0 or M.save()
 end
 
 ---Return a flat, picker-friendly list of recent and palette colors.

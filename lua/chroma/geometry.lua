@@ -1,10 +1,7 @@
 ---Color field and slider geometry for the color picker.
 ---
 ---Owns the constants (field dimensions, hue sections, slider widths) and the
----pure-math functions that map between pixel positions and color values.
----Extracting this from `ui.lua` eliminates the confusing forward-declaration
----pattern where `local` variables were declared as `nil` then reassigned as
----functions further down in the file.
+---pure-math functions that map between grid positions and color values.
 
 local color = require("chroma.color")
 local util = require("chroma.util")
@@ -115,9 +112,7 @@ end
 ---@param amount number 0..1
 ---@param key string `"r"`, `"g"`, or `"b"`.
 ---@return number
-function M.blend_channel(fg, bg, amount, key)
-	return math.floor(bg[key] + (fg[key] - bg[key]) * amount + 0.5)
-end
+function M.blend_channel(fg, bg, amount, key) return math.floor(bg[key] + (fg[key] - bg[key]) * amount + 0.5) end
 
 ---Return the slider background color derived from the active theme.
 ---@return DotconfigColor
@@ -126,44 +121,51 @@ function M.slider_background()
 		or { r = 22, g = 22, b = 22, a = 1 }
 end
 
+---@class ChromaSliderModel
+---@field color DotconfigColor The current color value.
+---@field hue number Hue in degrees, kept even for gray colors.
+---@field s number HSL saturation in percent.
+---@field l number HSL lightness in percent.
+---@field bg DotconfigColor Slider background from `slider_background()`.
+
+---Blend `fg` over `bg` and return the hex result.
+---@param fg table
+---@param bg table
+---@param amount number 0..1
+---@return string hex
+local function blend(fg, bg, amount)
+	return color.to_hex({
+		r = M.blend_channel(fg, bg, amount, "r"),
+		g = M.blend_channel(fg, bg, amount, "g"),
+		b = M.blend_channel(fg, bg, amount, "b"),
+		a = 1,
+	}, false)
+end
+
 ---Compute the hex color for a single slider segment.
 ---@param def table Channel definition from `color.channel_defs`.
 ---@param ratio number 0..1 position along the slider.
----@param current DotconfigColor The current color value.
+---@param model ChromaSliderModel Values of the current render.
 ---@return string hex
-function M.slider_color(def, ratio, current)
+function M.slider_color(def, ratio, model)
 	ratio = math.max(0, math.min(1, ratio))
 
 	local rgb_target = M.rgb_slider_targets[def.key]
 	if rgb_target then
-		local bg = M.slider_background()
-		return color.to_hex({
-			r = M.blend_channel(rgb_target, bg, ratio, "r"),
-			g = M.blend_channel(rgb_target, bg, ratio, "g"),
-			b = M.blend_channel(rgb_target, bg, ratio, "b"),
-			a = 1,
-		}, false)
+		return blend(rgb_target, model.bg, ratio)
 	end
 
-	local hsl = color.to_hsl(current)
 	if def.key == "h" then
-		return color.to_hex(color.from_hsl(ratio * 360, 100, 50, current.a), false)
+		return color.to_hex(color.from_hsl(ratio * 360, 100, 50, 1), false)
 	elseif def.key == "s" then
-		return color.to_hex(color.from_hsl(hsl.h, ratio * 100, math.max(30, math.min(70, hsl.l)), current.a), false)
+		return color.to_hex(color.from_hsl(model.hue, ratio * 100, math.max(30, math.min(70, model.l)), 1), false)
 	elseif def.key == "l" then
-		return color.to_hex(color.from_hsl(hsl.h, math.max(1, hsl.s), ratio * 100, current.a), false)
+		return color.to_hex(color.from_hsl(model.hue, math.max(1, model.s), ratio * 100, 1), false)
 	elseif def.key == "a" then
-		local bg = M.slider_background()
-		local fg = color.normalize(current)
-		return color.to_hex({
-			r = M.blend_channel(fg, bg, ratio, "r"),
-			g = M.blend_channel(fg, bg, ratio, "g"),
-			b = M.blend_channel(fg, bg, ratio, "b"),
-			a = 1,
-		}, false)
+		return blend(color.normalize(model.color), model.bg, ratio)
 	end
 
-	return color.to_hex(current, false)
+	return color.to_hex(model.color, false)
 end
 
 return M

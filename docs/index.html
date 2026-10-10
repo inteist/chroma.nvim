@@ -1228,62 +1228,91 @@ chroma.<span class="hl-func">palettes</span>()</code></pre>
         <!-- Highlight Groups Tab -->
         <div id="highlights-api" class="doc-content">
           <p>
-            Chroma sets up semantic highlight groups that automatically sync on
-            colorscheme switches:
+            Chroma derives its highlight groups from the active colorscheme,
+            refreshes them on colorscheme switches, and defines them with
+            <code>default = true</code>, so your own definitions win:
           </p>
           <table>
             <thead>
               <tr>
                 <th>Highlight Group</th>
-                <th>Default Link / Styling</th>
+                <th>Default / Styling</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td>ChromaNormal</td>
-                <td>Linked to <code>NormalFloat</code> (Main panel text)</td>
+                <td>
+                  <code>Normal</code> foreground on the
+                  <code>NormalFloat</code> background (Main panel text)
+                </td>
               </tr>
               <tr>
                 <td>ChromaBorder</td>
-                <td>Linked to <code>FloatBorder</code> (Panel outlines)</td>
+                <td><code>FloatBorder</code> foreground (Panel outlines)</td>
               </tr>
               <tr>
                 <td>ChromaTitle</td>
-                <td>Linked to <code>FloatTitle</code> (Header indicators)</td>
+                <td><code>Keyword</code> foreground, bold (Header titles)</td>
+              </tr>
+              <tr>
+                <td>ChromaSelectorTitle</td>
+                <td>
+                  Blue, bold (Format and channel labels, column headers)
+                </td>
               </tr>
               <tr>
                 <td>ChromaAccent</td>
                 <td>
-                  Linked to <code>Directory</code> (Highlighted selections)
+                  <code>Keyword</code> foreground, bold (Highlighted selections)
                 </td>
               </tr>
               <tr>
                 <td>ChromaActive</td>
                 <td>
-                  Linked to <code>PmenuSel</code> (Currently focused channel
-                  text)
+                  <code>Normal</code> foreground on the <code>Visual</code>
+                  background (Currently focused channel text)
                 </td>
               </tr>
               <tr>
                 <td>ChromaValue</td>
                 <td>
-                  Linked to <code>Number</code> (Color channel numerical value)
+                  <code>Normal</code> foreground (Color channel numerical value)
                 </td>
               </tr>
               <tr>
                 <td>ChromaMuted</td>
                 <td>
-                  Linked to <code>Comment</code> (Dimmed helper instructions)
+                  <code>Comment</code> foreground (Dimmed helper instructions)
                 </td>
               </tr>
               <tr>
+                <td>ChromaBarEmpty</td>
+                <td>
+                  <code>FloatBorder</code> foreground (Empty part of a slider)
+                </td>
+              </tr>
+              <tr>
+                <td>ChromaFooter</td>
+                <td><code>Comment</code> foreground (Footer frame)</td>
+              </tr>
+              <tr>
                 <td>ChromaFooterKey</td>
-                <td>Linked to <code>Keyword</code> (Footer shortcuts)</td>
+                <td><code>Comment</code> foreground, bold (Footer shortcuts)</td>
               </tr>
               <tr>
                 <td>ChromaFooterDesc</td>
+                <td>Gray (Footer shortcut descriptions)</td>
+              </tr>
+              <tr>
+                <td>ChromaBackdrop</td>
+                <td>Black (Translucent backdrop behind the picker)</td>
+              </tr>
+              <tr>
+                <td>ChromaEditorSwatch</td>
                 <td>
-                  Linked to <code>Comment</code> (Footer shortcut descriptions)
+                  Links to <code>ChromaActive</code> (Swatch after the target
+                  in other windows that show the source buffer)
                 </td>
               </tr>
             </tbody>
@@ -1378,7 +1407,13 @@ chroma.<span class="hl-func">palettes</span>()</code></pre>
                 ><span class="kb-key">q</span>
                 <span class="kb-key">esc</span></span
               >
-              <span class="kb-desc">Wipe UI buffer and abort selections</span>
+              <span class="kb-desc"
+                >Cancel and restore the original text</span
+              >
+            </div>
+            <div class="kb-row">
+              <span class="kb-keys"><span class="kb-key">?</span></span>
+              <span class="kb-desc">Show all keys</span>
             </div>
           </div>
 
@@ -1439,8 +1474,21 @@ chroma.<span class="hl-func">palettes</span>()</code></pre>
               >
             </div>
             <div class="kb-row">
+              <span class="kb-keys"
+                ><span class="kb-key">dd</span>
+                <span class="kb-key">p</span></span
+              >
+              <span class="kb-desc"
+                >Delete the color / move it to another palette</span
+              >
+            </div>
+            <div class="kb-row">
               <span class="kb-keys"><span class="kb-key">q</span></span>
               <span class="kb-desc">Close palettes manager window</span>
+            </div>
+            <div class="kb-row">
+              <span class="kb-keys"><span class="kb-key">?</span></span>
+              <span class="kb-desc">Show all keys</span>
             </div>
           </div>
         </div>

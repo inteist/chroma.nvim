@@ -5,6 +5,7 @@ local palette = require("chroma.palette")
 local highlights = require("chroma.highlights")
 local input = require("chroma.input")
 local store = require("chroma.store")
+local util = require("chroma.util")
 
 local M = {}
 
@@ -12,27 +13,61 @@ M.color = color
 
 local commands_created = false
 
-local function create_user_command(name, callback, opts)
-	pcall(vim.api.nvim_create_user_command, name, callback, opts)
+local function create_user_command(name, callback, opts) pcall(vim.api.nvim_create_user_command, name, callback, opts) end
+
+---Complete format names that start with the typed text.
+---@param arg_lead string
+---@return string[]
+local function format_complete(arg_lead)
+	return vim.tbl_filter(function(fmt) return vim.startswith(fmt, arg_lead) end, color.formats)
 end
 
-local function format_complete()
-	return color.formats
+---Focus the open picker instead of stacking a second one on top of it.
+---
+---`value` switches the picker to its own format unless `fmt` is given, as a
+---new picker and the picker's `i` prompt do.  `set_color()` ignores a format
+---that the target cannot take.
+---@param value? string Color to load into the open picker.
+---@param fmt? string Format for `value`.
+---@return ChromaState?
+local function focus_open_picker(value, fmt)
+	local active = state_mod.current()
+	if not (active and active:is_open()) then
+		return nil
+	end
+	active.win:focus()
+	if not value then
+		util.notify("Chroma is already open")
+		return active
+	end
+	local parsed, detected, err = color.parse_input(value)
+	if parsed then
+		active:set_color(parsed, fmt or detected)
+	else
+		util.notify(err or "Could not parse color", "error")
+	end
+	return active
 end
 
 ---Open the interactive color picker.
+---
+---When a picker is already open, it gets focus, `opts.value` is loaded into
+---it, and no second picker opens.
 ---@param opts? table
 function M.open(opts)
-	local state = state_mod.State.new(opts or {})
+	opts = opts or {}
+	local active = focus_open_picker(opts.value, opts.format)
+	if active then
+		return active
+	end
+	local state = state_mod.State.new(opts)
 	render.show(state)
 	return state
 end
 
 ---Open the palette manager.
 ---@param opts? table
-function M.palettes(opts)
-	return palette.open(opts)
-end
+function M.palettes(opts) return palette.open(opts) end
 
 ---Prompt for a color string and open it in the picker.
 function M.input()
@@ -48,10 +83,14 @@ end
 ---Open the picker for the color under the cursor or visual selection only.
 ---@param opts? table
 function M.open_under_cursor(opts)
+	local active = focus_open_picker()
+	if active then
+		return active
+	end
 	opts = opts or {}
 	local target = opts.selection and state_mod.locate_visual_target() or state_mod.locate_cursor_target()
 	if not target then
-		require("chroma.util").notify("No color under cursor", "warn")
+		util.notify("No color under cursor", "warn")
 		return nil
 	end
 	return M.open(vim.tbl_extend("force", opts, { target = target }))
@@ -61,7 +100,10 @@ end
 ---@param opts? table
 function M.copy_under_cursor(opts)
 	opts = opts or {}
-	local util = require("chroma.util")
+	if opts.format and not color.format_labels[opts.format] then
+		util.notify(("Unknown format %q. Formats: %s"):format(opts.format, table.concat(color.formats, ", ")), "error")
+		return
+	end
 	local target = opts.selection and state_mod.locate_visual_target() or state_mod.locate_cursor_target()
 	if not target then
 		util.notify("No color under cursor", "warn")
@@ -77,9 +119,7 @@ end
 
 ---Return the active picker state for advanced user customization.
 ---@return ChromaState?
-function M.current()
-	return state_mod.current()
-end
+function M.current() return state_mod.current() end
 
 ---Set highlight groups (re-exported for the ColorScheme autocmd).
 M.set_highlights = highlights.set_highlights
@@ -94,47 +134,55 @@ local function create_commands()
 	end
 	commands_created = true
 
-	create_user_command("ColorPicker", function(cmd)
-		M.open({
-			value = cmd.args ~= "" and cmd.args or nil,
-			selection = cmd.range > 0,
-		})
-	end, {
-		nargs = "?",
-		range = true,
-		desc = "Open Chroma, optionally seeded with a color value",
-	})
+	create_user_command(
+		"ColorPicker",
+		function(cmd)
+			M.open({
+				value = cmd.args ~= "" and cmd.args or nil,
+				selection = cmd.range > 0,
+			})
+		end,
+		{
+			nargs = "?",
+			range = true,
+			desc = "Open Chroma, optionally seeded with a color value",
+		}
+	)
 
-	create_user_command("ColorPickerInput", function()
-		M.input()
-	end, { desc = "Prompt for a color value and open the picker" })
+	create_user_command(
+		"ColorPickerInput",
+		function() M.input() end,
+		{ desc = "Prompt for a color value and open the picker" }
+	)
 
-	create_user_command("ColorPickerPalettes", function()
-		M.palettes()
-	end, { desc = "Open saved color palettes" })
+	create_user_command("ColorPickerPalettes", function() M.palettes() end, { desc = "Open saved color palettes" })
 
-	create_user_command("ColorPickerCursor", function(cmd)
-		M.open_under_cursor({ selection = cmd.range > 0 })
-	end, {
+	create_user_command("ColorPickerCursor", function(cmd) M.open_under_cursor({ selection = cmd.range > 0 }) end, {
 		range = true,
 		desc = "Open the color picker for the color under cursor or selection",
 	})
 
-	create_user_command("ColorPickerRecents", function()
-		M.palettes({ recents_only = true })
-	end, { desc = "Open recently used colors" })
+	create_user_command(
+		"ColorPickerRecents",
+		function() M.palettes({ recents_only = true }) end,
+		{ desc = "Open recently used colors" }
+	)
 
-	create_user_command("ColorPickerCopy", function(cmd)
-		M.copy_under_cursor({
-			selection = cmd.range > 0,
-			format = cmd.args ~= "" and cmd.args or nil,
-		})
-	end, {
-		nargs = "?",
-		range = true,
-		complete = format_complete,
-		desc = "Copy the color under cursor or selection, optionally converted to a format",
-	})
+	create_user_command(
+		"ColorPickerCopy",
+		function(cmd)
+			M.copy_under_cursor({
+				selection = cmd.range > 0,
+				format = cmd.args ~= "" and cmd.args or nil,
+			})
+		end,
+		{
+			nargs = "?",
+			range = true,
+			complete = format_complete,
+			desc = "Copy the color under cursor or selection, optionally converted to a format",
+		}
+	)
 end
 
 ---Configure the color picker modules, persistence and user commands.

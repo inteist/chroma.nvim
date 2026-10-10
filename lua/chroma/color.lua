@@ -127,9 +127,11 @@ end
 
 -- Parse a hex colour string in any common notation: #rgb, #rgba, #rrggbb,
 -- #rrggbbaa, 0xRRGGBB, or 0xAARRGGBB.  Returns (color, format) or nil.
+-- The `#` or `0x` prefix is required, so words such as `add` or numbers such
+-- as `123` are not colors.
 local function parse_hex(value)
 	local text = trim(value):lower()
-	local hex = text:match("^#?([%da-f]+)$")
+	local hex = text:match("^#([%da-f]+)$")
 	local is_0x = false
 	if not hex then
 		hex = text:match("^0x([%da-f]+)$")
@@ -358,6 +360,12 @@ function M.normalize(c)
 		a = clamp(c.a == nil and 1 or c.a, 0, 1),
 	}
 end
+
+---Whether two colors have the same channels.
+---@param a DotconfigColor
+---@param b DotconfigColor
+---@return boolean
+function M.equal(a, b) return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a end
 
 ---Return a stable lowercase `#rrggbb` string for a color.
 ---@param c DotconfigColor
@@ -589,10 +597,31 @@ local function tuple_alpha_is_usable(kind, parts, indexes)
 	return kind ~= "unit" or tuple_rgb_looks_color_like(parts, indexes)
 end
 
+-- Return true when the raw RGB values use a 0-1 float scale, as in shader or
+-- engine code (`vec3(0.5, 0.5, 0.5)`, `Color(1, 1, 1, 0.5)`): every value
+-- lies in [0, 1] and at least one is above 0.  Byte colors made only of 0 and
+-- 1 values are practically never meant.  The picker writes RGB back as 0-255
+-- bytes, so such tuples are not treated as colors at all.  All-zero RGB is
+-- black on both scales and stays a color.
+local function uses_unit_scale(values)
+	local above_zero = false
+	for _, raw in ipairs(values) do
+		local number, is_percent = parse_strict_number(raw)
+		if not number or is_percent or number < 0 or number > 1 then
+			return false
+		end
+		above_zero = above_zero or number > 0
+	end
+	return above_zero
+end
+
 -- Shared implementation: parse three raw string values as RGB components,
 -- combine with the already-parsed alpha, normalise, and return under the
 -- regular function-call format family (`rgba` / `argb`).
 local function build_color_tuple(r_raw, g_raw, b_raw, a, fmt)
+	if uses_unit_scale({ r_raw, g_raw, b_raw }) then
+		return nil
+	end
 	local r = parse_tuple_rgb_component(r_raw)
 	local g = parse_tuple_rgb_component(g_raw)
 	local b = parse_tuple_rgb_component(b_raw)
@@ -654,7 +683,7 @@ local function parse_prefixed_tuple(args)
 	end
 
 	local parts = split_args(args)
-	if #parts ~= 3 or not tuple_rgb_looks_color_like(parts, { 1, 2, 3 }) then
+	if #parts ~= 3 or not tuple_rgb_looks_color_like(parts, { 1, 2, 3 }) or uses_unit_scale(parts) then
 		return nil
 	end
 	local r = parse_tuple_rgb_component(parts[1])
@@ -703,15 +732,17 @@ local function parse_hsv(args)
 	return M.from_hsv(h, s, v, a), "hsv"
 end
 
----Return the inner argument span for an arbitrary prefixed parenthesised
----RGB/RGBA/ARGB tuple. Built-in colour functions (`rgba(...)`,
+---Return the inner argument span for an RGB/RGBA/ARGB tuple that is not a
+---built-in colour function. Built-in colour functions (`rgba(...)`,
 ---`argb(...)`, etc.) own their prefix as part of the format, but
----language-specific wrappers like
----`Color(...)` or `make_color(...)` should keep the wrapper and replace only
----the numeric colour arguments.
+---language-specific wrappers like `Color(...)` or `make_color(...)` and bare
+---tuples like `(255, 255, 255, 0.8)` keep the wrapper or the parentheses, and
+---only the numeric colour arguments are replaced.  `bare` is true for a
+---tuple without a name.
 ---@param value string
 ---@param fmt? string
----@return table? span 0-based `{ start_col, end_col }` relative to `value`.
+---@return { start_col: number, end_col: number, mode: string, suffix_len: number, bare: boolean }? span
+---0-based columns relative to `value`.
 function M.replacement_span(value, fmt)
 	if fmt and fmt ~= "rgb" and fmt ~= "rgba" and fmt ~= "argb" then
 		return nil
@@ -719,10 +750,11 @@ function M.replacement_span(value, fmt)
 
 	local text = trim(value)
 	local name = text:match("^([%a_][%w_%.:]*)%s*%b()$")
-	if not (name and name:match("[%w_]$")) then
-		return nil
-	end
-	if named_paren_formats[name:lower()] then
+	if name then
+		if not name:match("[%w_]$") or named_paren_formats[name:lower()] then
+			return nil
+		end
+	elseif not text:match("^%b()$") then
 		return nil
 	end
 
@@ -735,6 +767,7 @@ function M.replacement_span(value, fmt)
 		end_col = #text - 1,
 		mode = "args",
 		suffix_len = 1,
+		bare = name == nil,
 	}
 end
 
@@ -795,6 +828,23 @@ function M.parse(value)
 	return nil, nil, ("could not parse color value: %s"):format(value)
 end
 
+---Parse a color that the user typed or configured (a command argument, the
+---input prompt, `default_color`).  Unlike `parse()`, this also accepts hex
+---digits without `#` (`7cd5ff`), because the user already said that the
+---value is a color.  Color detection in buffers keeps using `parse()`.
+---@param value string
+---@return DotconfigColor? color
+---@return string? format
+---@return string? error
+function M.parse_input(value)
+	local text = trim(value)
+	local digits = #text
+	if text:match("^%x+$") and (digits == 3 or digits == 4 or digits == 6 or digits == 8) then
+		return M.parse("#" .. text)
+	end
+	return M.parse(text)
+end
+
 -- Format a number as a rounded percentage string (e.g. 75 → "75%").
 local function percent(value) return tostring(round(value)) .. "%" end
 
@@ -832,9 +882,9 @@ function M.format_args(c, fmt)
 		return ("%d, %d, %d, %s"):format(c.r, c.g, c.b, alpha_string(c.a))
 	end
 	-- Safety net: formats without a parenthesised representation (hex, hexa,
-	-- etc.) fall through to the full formatter.  In practice this path is
-	-- unreachable because `replacement_text()` only routes here for rgb/rgba/
-	-- argb formats, but the fallback keeps the function total.
+	-- etc.) fall through to the full formatter.  `State:formats()` keeps
+	-- wrapper targets on rgb/rgba or argb, so the picker does not reach this
+	-- path; the fallback keeps the function total for other callers.
 	return M.format(c, fmt)
 end
 
@@ -872,17 +922,6 @@ function M.format(c, fmt)
 	end
 
 	return M.to_hex(c, c.a < 1)
-end
-
----Return every supported representation for a color.
----@param c DotconfigColor
----@return table<string, string>
-function M.formatted(c)
-	local ret = {}
-	for _, fmt in ipairs(M.formats) do
-		ret[fmt] = M.format(c, fmt)
-	end
-	return ret
 end
 
 ---Find a channel definition by short key (`h`, `s`, `r`, etc.).
@@ -969,7 +1008,8 @@ function M.contrast(c)
 		return channel <= 0.03928 and channel / 12.92 or ((channel + 0.055) / 1.055) ^ 2.4
 	end
 	local luminance = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-	return luminance > 0.5 and "#000000" or "#ffffff"
+	-- Above ~0.179 black text has a higher WCAG contrast ratio than white text.
+	return luminance > 0.179 and "#000000" or "#ffffff"
 end
 
 -- Forward declaration so `add_match` can call `overlaps` before its
@@ -979,39 +1019,48 @@ local overlaps
 -- Attempt to register a candidate span [start_idx, end_idx] as a colour
 -- match.  Skips the candidate if it overlaps an already-registered match,
 -- then parses the text and enriches the match with a replacement span
--- (for prefixed tuples) when applicable.
+-- (for prefixed and bare tuples) when applicable.  Returns true when the
+-- candidate was registered.
 local function add_match(matches, line, start_idx, end_idx)
 	local candidate = { start_col = start_idx - 1, end_col = end_idx }
 	for _, existing in ipairs(matches) do
 		if overlaps(candidate, existing) then
-			return
+			return false
 		end
 	end
 
 	local text = line:sub(start_idx, end_idx)
 	local color, fmt = M.parse(text)
-	if color then
-		local match = {
-			start_col = candidate.start_col,
-			end_col = candidate.end_col,
-			text = text,
-			color = color,
-			format = fmt,
-		}
-		local span = M.replacement_span(text, fmt)
-		if span then
-			match.replace_start_col = candidate.start_col + span.start_col
-			match.replace_end_col = candidate.start_col + span.end_col
-			match.replace_mode = span.mode
-			match.replace_text = line:sub(match.replace_start_col + 1, match.replace_end_col)
-			match.replace_suffix_len = span.suffix_len or 0
-		end
-		matches[#matches + 1] = match
+	if not color then
+		return false
 	end
+
+	local match = {
+		start_col = candidate.start_col,
+		end_col = candidate.end_col,
+		text = text,
+		color = color,
+		format = fmt,
+	}
+	local span = M.replacement_span(text, fmt)
+	if span then
+		match.replace_start_col = candidate.start_col + span.start_col
+		match.replace_end_col = candidate.start_col + span.end_col
+		match.replace_mode = span.mode
+		match.replace_text = line:sub(match.replace_start_col + 1, match.replace_end_col)
+		match.replace_suffix_len = span.suffix_len or 0
+		match.replace_bare = span.bare
+	end
+	matches[#matches + 1] = match
+	return true
 end
 
 -- Return true when two match spans [start_col, end_col) overlap.
 function overlaps(a, b) return a.start_col < b.end_col and b.start_col < a.end_col end
+
+-- Return the character before byte `s` and the character after byte `e`
+-- ("" at the line edges).
+local function neighbours(line, s, e) return line:sub(s - 1, s - 1), line:sub(e + 1, e + 1) end
 
 ---Find all parseable color literals in a single line of text.
 ---
@@ -1022,6 +1071,9 @@ function overlaps(a, b) return a.start_col < b.end_col and b.start_col < a.end_c
 ---more specific pattern (e.g. `rgba(...)` prevents the bare-tuple pass
 ---from also matching its inner `(...)`).
 ---
+---Hex literals and color names only match as whole tokens, so identifiers
+---such as `#feed-list`, `&#039;` or `is_red` are not colors.
+---
 ---The returned columns are byte-based and compatible with `nvim_buf_set_text`.
 ---@param line string
 ---@return table[] matches
@@ -1029,11 +1081,16 @@ function M.find_all(line)
 	local matches = {}
 	local start = 1
 	while true do
-		local s, e = line:find("#%x+", start)
+		-- `%f[^%w_%-]` stops `#feed-list` and `#add_item` from matching.
+		local s, e = line:find("#%x+%f[^%w_%-]", start)
 		if not s then
 			break
 		end
-		add_match(matches, line, s, e)
+		-- A word character or `&` before `#` means a URL fragment or an HTML entity.
+		local before = neighbours(line, s, e)
+		if not before:match("[%w_&]") then
+			add_match(matches, line, s, e)
+		end
 		start = e + 1
 	end
 
@@ -1053,38 +1110,47 @@ function M.find_all(line)
 		if not s then
 			break
 		end
-		add_match(matches, line, s, e)
-		start = e + 1
+		if add_match(matches, line, s, e) then
+			start = e + 1
+		else
+			-- Not a color call (for example `linear-gradient(...)`): continue
+			-- inside its arguments, so nested color calls keep their prefix.
+			start = line:find("%(", s) + 1
+		end
 	end
 
-	-- Scan for bare parenthesised tuples `(...)`. Function-style values with
-	-- known or arbitrary identifier prefixes are captured by the pass above, so
-	-- overlap checks prevent this pass from returning only their inner args. We
-	-- walk one `(` at a time; `%b()` ensures we only match balanced pairs. For
-	-- typical source lines this is O(n); pathological lines with many unmatched
-	-- `(` characters could be quadratic, but that is not a realistic concern
-	-- for colour literal scanning.
+	-- Scan for bare parenthesised tuples `(...)`. A `(` directly after a name
+	-- opens call arguments, which the pass above handles, so it is skipped
+	-- here. We walk one `(` at a time; `%b()` ensures we only match balanced
+	-- pairs. For typical source lines this is O(n); pathological lines with
+	-- many unmatched `(` characters could be quadratic, but that is not a
+	-- realistic concern for colour literal scanning.
 	start = 1
 	while true do
 		local s = line:find("%(", start)
 		if not s then
 			break
 		end
-		local balanced_start, e = line:find("%b()", s)
-		if balanced_start == s and e then
-			add_match(matches, line, s, e)
+		local before = neighbours(line, s, s)
+		if not before:match("[%w_]") then
+			local balanced_start, e = line:find("%b()", s)
+			if balanced_start == s and e then
+				add_match(matches, line, s, e)
+			end
 		end
 		start = s + 1
 	end
 
 	start = 1
 	while true do
-		local s, e = line:find("%f[%a][%a]+%f[^%a]", start)
+		local s, e = line:find("%a+", start)
 		if not s then
 			break
 		end
-		local name = line:sub(s, e):lower()
-		if M.names[name] then
+		-- Skip words that belong to an identifier or selector: `is_red`,
+		-- `red_button`, `colors.red`, `--color-red`, `#red`, `$red`, `@red`.
+		local before, after = neighbours(line, s, e)
+		if M.names[line:sub(s, e):lower()] and not before:match("[%w_%.%-#%$@]") and not after:match("[%w_%-]") then
 			add_match(matches, line, s, e)
 		end
 		start = e + 1

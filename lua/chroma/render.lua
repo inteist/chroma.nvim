@@ -19,6 +19,13 @@ local M = {}
 
 local CHANNEL_LABEL_WIDTH = 11
 
+---Byte column of the `▸` selection marker on channel rows.
+local MARKER_COL = 2
+
+---Indent of the color field and the hue marker row: two spaces, the marker
+---column, the channel label column and two spaces.
+local FIELD_PREFIX = "  " .. "  " .. align("", CHANNEL_LABEL_WIDTH) .. "  "
+
 -- ── Line building helpers ────────────────────────────────────────────────────
 
 ---Append a composed line to the lines + hls arrays.
@@ -84,9 +91,7 @@ end
 local function hue_slider_parts()
 	local parts = {}
 	for index, hue in ipairs(geo.hue_sections) do
-		local group = ("ChromaHue%03d"):format(index)
-		util.set_hl(group, { fg = color.to_hex(color.from_hsl(hue, 100, 50, 1), false) })
-		parts[#parts + 1] = { string.rep("█", geo.HUE_SEGMENT_WIDTH), group }
+		parts[#parts + 1] = { string.rep("█", geo.HUE_SEGMENT_WIDTH), hl_mod.hue_hl(index, hue) }
 	end
 	return parts
 end
@@ -112,15 +117,11 @@ end
 ---@return table[]
 local function color_field_parts(state, row)
 	local parts = {}
-	local position = {
-		x = state.field_x or geo.color_field_position(state.color).x,
-		y = state.field_y or geo.color_field_position(state.color).y,
-	}
 	for x = 1, geo.COLOR_FIELD_WIDTH do
-		local active = x == position.x and row == position.y
+		local active = x == state.field_x and row == state.field_y
 		parts[#parts + 1] = {
 			active and "◆" or "█",
-			hl_mod.color_field_hl(state.hue, x, row, active, state.color.a),
+			active and hl_mod.field_cursor_hl(state.hue, x, row) or hl_mod.field_hl(x, row),
 		}
 	end
 	return parts
@@ -130,9 +131,9 @@ end
 ---@param def table Channel definition.
 ---@param value number Current channel value.
 ---@param width number Slider width in cells.
----@param current DotconfigColor
+---@param model ChromaSliderModel
 ---@return table[]
-local function slider_parts(def, value, width, current)
+local function slider_parts(def, value, width, model)
 	if def.key == "h" then
 		return hue_slider_parts()
 	end
@@ -146,7 +147,7 @@ local function slider_parts(def, value, width, current)
 	for index = 1, width do
 		local segment_ratio = rgb_slider and index / width or (width == 1 and 1 or (index - 1) / (width - 1))
 		if index <= fill then
-			parts[#parts + 1] = { "█", hl_mod.slider_hl(def, index, segment_ratio, current) }
+			parts[#parts + 1] = { "█", hl_mod.slider_hl(def, index, segment_ratio, model) }
 		else
 			parts[#parts + 1] = rgb_slider and { " " } or { "░", "ChromaBarEmpty" }
 		end
@@ -173,6 +174,8 @@ local function picker_footer()
 		{ "alette ", "ChromaFooterDesc" },
 		{ " y", "ChromaFooterKey" },
 		{ "ank ", "ChromaFooterDesc" },
+		{ " ?", "ChromaFooterKey" },
+		{ " help ", "ChromaFooterDesc" },
 		{ " ", "ChromaFooter" },
 	}
 	-- cspell: enable
@@ -180,40 +183,54 @@ end
 
 -- ── Main render ──────────────────────────────────────────────────────────────
 
+---Describe what confirm does with the color.
+---@param state ChromaState
+---@return string
+local function mode_label(state)
+	if state.target then
+		return state.live_preview and "live replacement" or "replace on confirm"
+	end
+	return state.insert_on_confirm and "insert on confirm" or "no target"
+end
+
 ---Build the complete buffer model for the picker window.
 ---@param state ChromaState
 ---@return string[] lines
 ---@return table[] hls
+---@return { row: number, col: number }? cursor 0-based position of the active control.
 local function build_model(state)
 	hl_mod.ensure()
 	local cfg = state_mod.get_config()
 	local lines = {}
 	local hls = {}
+	local cursor
 	local swatch = hl_mod.live_swatch_hl(state.color, false, "Current")
 	local text_swatch = hl_mod.live_swatch_hl(state.color, true, "CurrentText")
-	local target_label = state.target and "live replacement" or "insert on confirm"
 	local preview = { { string.rep("█", geo.PREVIEW_WIDTH), swatch } }
 	local hex_preview = { { " " .. color.to_hex(state.color, state.color.a < 1) .. " ", text_swatch } }
 	local format_lines = {
 		{
 			{ "  " },
 			{ "Chroma", "ChromaTitle" },
-			{ "  •  " .. target_label, "ChromaMuted" },
+			{ "  •  " .. mode_label(state), "ChromaMuted" },
 		},
 		{ { "  Formats", "ChromaTitle" } },
 	}
 
+	-- Formats the target cannot take (see `State:formats()`) are shown muted.
+	local available = state:formats()
 	for _, fmt in ipairs(cfg.format_order) do
 		local active = fmt == state.format
+		local usable = vim.tbl_contains(available, fmt)
 		format_lines[#format_lines + 1] = {
 			{ "  " },
 			{ active and "● " or "○ ", active and "ChromaAccent" or "ChromaMuted" },
 			{
 				align(color.format_labels[fmt], 13),
-				active and "ChromaActive" or "ChromaSelectorTitle",
+				active and "ChromaActive" or (usable and "ChromaSelectorTitle" or "ChromaMuted"),
 			},
 			{ "  " },
-			{ color.format(state.color, fmt), "ChromaValue" },
+			{ color.format(state.color, fmt), usable and "ChromaValue" or "ChromaMuted" },
 		}
 	end
 
@@ -224,11 +241,6 @@ local function build_model(state)
 	add_split_line(lines, hls, { { "  " } }, hex_preview, geo.LAYOUT_WIDTH)
 	add_line(lines, hls, { { "" } })
 
-	state.field_cursor = nil
-	local field_position = {
-		x = state.field_x or geo.color_field_position(state.color).x,
-		y = state.field_y or geo.color_field_position(state.color).y,
-	}
 	add_line(lines, hls, {
 		{ "  " },
 		{
@@ -242,18 +254,14 @@ local function build_model(state)
 		{ "  " },
 		{ "hjkl or arrows to adjust saturation", "ChromaMuted" },
 	})
-	local field_prefix_text = "  " .. "  " .. align("", 11) .. "  "
+	hl_mod.define_field(state.hue)
 	for row = 1, geo.COLOR_FIELD_HEIGHT do
-		local prefix = { { "  " }, { "  " }, { align("", 11) }, { "  " } }
-		local field_row = #lines
-		vim.list_extend(prefix, color_field_parts(state, row))
-		add_line(lines, hls, prefix)
-		if row == field_position.y then
-			state.field_cursor = {
-				row = field_row,
-				col = #field_prefix_text + ((field_position.x - 1) * #"█"),
-			}
+		if state.field_active and row == state.field_y then
+			cursor = { row = #lines, col = #FIELD_PREFIX + (state.field_x - 1) * #"█" }
 		end
+		local parts = { { FIELD_PREFIX } }
+		vim.list_extend(parts, color_field_parts(state, row))
+		add_line(lines, hls, parts)
 	end
 
 	add_line(lines, hls, { { "" } })
@@ -261,23 +269,33 @@ local function build_model(state)
 		{ "  Channels", "ChromaTitle" },
 		{ "  (hjkl or arrows to adjust values)", "ChromaMuted" },
 	})
+	---@type ChromaSliderModel
+	local model = {
+		color = state.color,
+		hue = state.hue,
+		s = state.hsl.s,
+		l = state.hsl.l,
+		bg = geo.slider_background(),
+	}
 	for index, def in ipairs(color.channel_defs) do
-		local value = def.key == "h" and state.hue or color.channel_value(state.color, def.key)
+		local value = state:channel_value(def.key)
 		local selected = not state.field_active and index == state.channel_index
 		if def.key == "h" then
-			local marker = { { "  " }, { "  " }, { align("", 11) }, { "  " } }
+			local marker = { { FIELD_PREFIX } }
 			vim.list_extend(marker, hue_marker_parts(value))
 			add_line(lines, hls, marker)
+		end
+		if selected then
+			-- Keep the cursor on the selected row so a short window scrolls to it.
+			cursor = { row = #lines, col = MARKER_COL }
 		end
 		local parts = {
 			{ "  " },
 			{ selected and "▸ " or "  ", selected and "ChromaAccent" or "ChromaMuted" },
 		}
 		vim.list_extend(parts, channel_label_parts(def.label, selected))
-		vim.list_extend(parts, {
-			{ "  " },
-		})
-		vim.list_extend(parts, slider_parts(def, value, geo.CHANNEL_SLIDER_WIDTH, state.color))
+		parts[#parts + 1] = { "  " }
+		vim.list_extend(parts, slider_parts(def, value, geo.CHANNEL_SLIDER_WIDTH, model))
 		vim.list_extend(parts, {
 			{ "  " },
 			{
@@ -287,27 +305,87 @@ local function build_model(state)
 		})
 		add_line(lines, hls, parts)
 	end
-	return lines, hls
+	return lines, hls, cursor
 end
 
 ---Flush the rendered model into the picker buffer.
 ---@param state ChromaState
 local function render(state)
-	if not (state.win and state.win.buf and vim.api.nvim_buf_is_valid(state.win.buf)) then
+	local win = state.win
+	if not (win and win:buf_valid()) then
 		return
 	end
-	local lines, hls = build_model(state)
-	vim.bo[state.win.buf].modifiable = true
-	vim.api.nvim_buf_set_lines(state.win.buf, 0, -1, false, lines)
-	vim.api.nvim_buf_clear_namespace(state.win.buf, render_ns, 0, -1)
+	local lines, hls, cursor = build_model(state)
+	local buf = win.buf
+	vim.api.nvim_buf_clear_namespace(buf, render_ns, 0, -1)
+	vim.bo[buf].modifiable = true
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modifiable = false
 	for _, h in ipairs(hls) do
-		vim.api.nvim_buf_add_highlight(state.win.buf, render_ns, h.hl, h.row, h.start_col, h.end_col)
+		vim.api.nvim_buf_set_extmark(buf, render_ns, h.row, h.start_col, { end_col = h.end_col, hl_group = h.hl })
 	end
-	vim.bo[state.win.buf].modifiable = false
-	if state.field_cursor and state.win.win and vim.api.nvim_win_is_valid(state.win.win) then
-		pcall(vim.api.nvim_win_set_cursor, state.win.win, { state.field_cursor.row + 1, state.field_cursor.col })
+	if cursor and win:win_valid() then
+		pcall(vim.api.nvim_win_set_cursor, win.win, { cursor.row + 1, cursor.col })
 	end
-	state.win:set_title("󰏘  Chroma", "center")
+end
+
+-- ── Keymaps ──────────────────────────────────────────────────────────────────
+
+---Picker keys that call a `ChromaState` method: lhs, method, arguments, description.
+---The order is the order of the help popup.
+local STATE_KEYS = {
+	{ "<cr>", "confirm", {}, "Apply" },
+	{ "q", "cancel", {}, "Cancel" },
+	{ "<esc>", "cancel", {}, "Cancel" },
+	{ "h", "adjust", { -1 }, "Left / Decrease" },
+	{ "<left>", "adjust", { -1 }, "Left / Decrease" },
+	{ "l", "adjust", { 1 }, "Right / Increase" },
+	{ "<right>", "adjust", { 1 }, "Right / Increase" },
+	{ "k", "adjust_vertical", { -1 }, "Up / Previous" },
+	{ "<up>", "adjust_vertical", { -1 }, "Up / Previous" },
+	{ "j", "adjust_vertical", { 1 }, "Down / Next" },
+	{ "<down>", "adjust_vertical", { 1 }, "Down / Next" },
+	{ "<s-left>", "adjust", { -1, true }, "Left ×3 / Decrease ×10" },
+	{ "-", "adjust", { -1, true }, "Left ×3 / Decrease ×10" },
+	{ "<s-right>", "adjust", { 1, true }, "Right ×3 / Increase ×10" },
+	{ "+", "adjust", { 1, true }, "Right ×3 / Increase ×10" },
+	{ "<s-up>", "adjust_vertical", { -1, true }, "Up ×3" },
+	{ "<s-down>", "adjust_vertical", { 1, true }, "Down ×3" },
+	{ "<tab>", "next_channel", { 1 }, "Next control" },
+	{ "<s-tab>", "next_channel", { -1 }, "Previous control" },
+	{ "c", "select_field", {}, "Color field" },
+	{ "H", "select_channel", { "h" }, "Hue" },
+	{ "S", "select_channel", { "s" }, "Saturation" },
+	{ "L", "select_channel", { "l" }, "Lightness" },
+	{ "R", "select_channel", { "r" }, "Red" },
+	{ "G", "select_channel", { "g" }, "Green" },
+	{ "B", "select_channel", { "b" }, "Blue" },
+	{ "A", "select_channel", { "a" }, "Alpha" },
+	{ "f", "cycle_format", { 1 }, "Next format" },
+	{ "F", "cycle_format", { -1 }, "Previous format" },
+	{ "i", "prompt_value", {}, "Input color" },
+	{ "a", "prompt_save_palette", {}, "Save to palette" },
+	{ "y", "copy", {}, "Copy" },
+	{ "Y", "copy_all", {}, "Copy all formats" },
+}
+
+---Build the picker key specs for `state`.
+---@param state ChromaState
+---@return ChromaWindowKey[]
+local function picker_keys(state)
+	-- Lazy-load palette module to avoid circular requires at file load time.
+	local palette = require("chroma.palette")
+	local specs = {}
+	for _, key in ipairs(STATE_KEYS) do
+		local method, args = key[2], key[3]
+		specs[#specs + 1] = { key[1], function() state[method](state, unpack(args)) end, desc = key[4] }
+	end
+	vim.list_extend(specs, {
+		{ "p", function() palette.open({ state = state }) end, desc = "Palettes" },
+		{ "r", function() palette.open({ state = state, recents_only = true }) end, desc = "Recents" },
+		{ "?", function(win) win:toggle_help() end, desc = "Help" },
+	})
+	return specs
 end
 
 -- ── Window creation ──────────────────────────────────────────────────────────
@@ -315,15 +393,17 @@ end
 ---Create and show the picker window for the given state.
 ---@param state ChromaState
 function M.show(state)
-	-- Lazy-load palette module to avoid circular requires at file load time.
-	local palette = require("chroma.palette")
+	-- An Insert mode mapping can open the picker; its buffer is not modifiable.
+	local mode = vim.api.nvim_get_mode().mode
+	local was_inserting = mode:find("^[iR]") ~= nil or mode:find("^ni") ~= nil
+	if was_inserting then
+		vim.cmd("stopinsert")
+	end
 
 	state_mod.set_current(state)
 
 	-- Wire the render method into the state so `state:render()` works.
-	function state:render()
-		render(self)
-	end
+	function state:render() render(self) end
 
 	hl_mod.ensure()
 	local cfg = state_mod.get_config()
@@ -334,225 +414,10 @@ function M.show(state)
 		text = { "" },
 		ft = "chroma",
 		height = geo.PICKER_HEIGHT + math.max(0, format_rows - 10),
+		title = "󰏘  Chroma",
 		footer = picker_footer(),
-		keys = {
-			q = {
-				function()
-					state:cancel()
-				end,
-				desc = "Cancel",
-			},
-			["<esc>"] = {
-				function()
-					state:cancel()
-				end,
-				desc = "Cancel",
-			},
-			["<cr>"] = {
-				function()
-					state:confirm()
-				end,
-				desc = "Apply",
-			},
-			h = {
-				function()
-					state:adjust(-1)
-				end,
-				desc = "Left / Decrease",
-			},
-			l = {
-				function()
-					state:adjust(1)
-				end,
-				desc = "Right / Increase",
-			},
-			j = {
-				function()
-					state:adjust_vertical(1)
-				end,
-				desc = "Down / Next",
-			},
-			k = {
-				function()
-					state:adjust_vertical(-1)
-				end,
-				desc = "Up / Previous",
-			},
-			["<left>"] = {
-				function()
-					state:adjust(-1)
-				end,
-				desc = "Left / Decrease",
-			},
-			["<right>"] = {
-				function()
-					state:adjust(1)
-				end,
-				desc = "Right / Increase",
-			},
-			["<down>"] = {
-				function()
-					state:adjust_vertical(1)
-				end,
-				desc = "Down / Next",
-			},
-			["<up>"] = {
-				function()
-					state:adjust_vertical(-1)
-				end,
-				desc = "Up / Previous",
-			},
-			["<s-left>"] = {
-				function()
-					state:adjust(-1, true)
-				end,
-				desc = "Left ×3 / Decrease ×10",
-			},
-			["<s-right>"] = {
-				function()
-					state:adjust(1, true)
-				end,
-				desc = "Right ×3 / Increase ×10",
-			},
-			["<s-down>"] = {
-				function()
-					state:adjust_vertical(1, true)
-				end,
-				desc = "Down ×3",
-			},
-			["<s-up>"] = {
-				function()
-					state:adjust_vertical(-1, true)
-				end,
-				desc = "Up ×3",
-			},
-			["-"] = {
-				function()
-					state:adjust(-1, true)
-				end,
-				desc = "Decrease ×10",
-			},
-			["+"] = {
-				function()
-					state:adjust(1, true)
-				end,
-				desc = "Increase ×10",
-			},
-			["<tab>"] = {
-				function()
-					state:next_channel(1)
-				end,
-				desc = "Next Control",
-			},
-			["<s-tab>"] = {
-				function()
-					state:next_channel(-1)
-				end,
-				desc = "Previous Control",
-			},
-			c = {
-				function()
-					state:select_field()
-				end,
-				desc = "Color Field",
-			},
-			H = {
-				function()
-					state:select_channel("h")
-				end,
-				desc = "Hue",
-			},
-			S = {
-				function()
-					state:select_channel("s")
-				end,
-				desc = "Saturation",
-			},
-			L = {
-				function()
-					state:select_channel("l")
-				end,
-				desc = "Lightness",
-			},
-			R = {
-				function()
-					state:select_channel("r")
-				end,
-				desc = "Red",
-			},
-			G = {
-				function()
-					state:select_channel("g")
-				end,
-				desc = "Green",
-			},
-			B = {
-				function()
-					state:select_channel("b")
-				end,
-				desc = "Blue",
-			},
-			A = {
-				function()
-					state:select_channel("a")
-				end,
-				desc = "Alpha",
-			},
-			f = {
-				function()
-					state:cycle_format(1)
-				end,
-				desc = "Next Format",
-			},
-			F = {
-				function()
-					state:cycle_format(-1)
-				end,
-				desc = "Previous Format",
-			},
-			i = {
-				function()
-					state:prompt_value()
-				end,
-				desc = "Input Color",
-			},
-			a = {
-				function()
-					state:prompt_save_palette()
-				end,
-				desc = "Save Palette",
-			},
-			p = {
-				function()
-					palette.open({ state = state })
-				end,
-				desc = "Palettes",
-			},
-			r = {
-				function()
-					palette.open({ state = state, recents_only = true })
-				end,
-				desc = "Recents",
-			},
-			y = {
-				function()
-					state:copy()
-				end,
-				desc = "Copy",
-			},
-			Y = {
-				function()
-					state:copy_all()
-				end,
-				desc = "Copy All",
-			},
-			["?"] = {
-				function(win)
-					win:toggle_help({ col_width = 18, key_width = 12 })
-				end,
-				desc = "Help",
-			},
-		},
+		hl_ns = hl_mod.ns,
+		keys = picker_keys(state),
 		on_close = function()
 			if state_mod.current() == state and not state.closed then
 				state:cancel(false)
@@ -560,8 +425,20 @@ function M.show(state)
 		end,
 	})
 	state.win:show()
+	-- After the picker took focus, so `WinLeave` handlers of the source window
+	-- (for example a 'winhighlight' for inactive windows) have already run.
+	state:attach_editor_highlights()
 	render(state)
 	state:sync_editor_preview()
+	if was_inserting then
+		-- Leaving Insert mode moves the cursor one cell left after this call
+		-- returns; render again to put it back on the active control.
+		vim.schedule(function()
+			if state:is_open() then
+				render(state)
+			end
+		end)
+	end
 end
 
 return M
