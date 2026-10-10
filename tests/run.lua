@@ -213,6 +213,27 @@ test("input prompt floats above the picker and gives focus back", function()
 	state:cancel()
 end)
 
+test("typed and configured colors accept hex digits without #", function()
+	local chroma = setup_chroma({ default_color = "7cd5ff" })
+	local state = chroma.open()
+	assert_eq("#7cd5ff", require("chroma.color").to_hex(state.color), "default_color without #")
+	state:cancel()
+	state = chroma.open({ value = "ff8800" })
+	assert_eq("#ff8800", require("chroma.color").to_hex(state.color), ":ColorPicker ff8800")
+	state:set_color("00ff00")
+	assert_eq("#00ff00", require("chroma.color").to_hex(state.color), "set_color() with a string")
+	state:cancel()
+	local store = require("chroma.store")
+	assert_true(store.add_recent("123456") ~= nil, "store.add_recent() with a string")
+	assert_true(store.add_to_palette("Typed", "abcdef") ~= nil, "store.add_to_palette() with a string")
+	local messages = capture_notify(function() setup_chroma({ default_color = "not a color" }) end)
+	assert_eq(vim.log.levels.WARN, messages[1] and messages[1].level, "an invalid default_color is reported")
+	state = chroma.open()
+	assert_eq("#7cd5ff", require("chroma.color").to_hex(state.color), "and replaced with the built-in default")
+	state:cancel()
+	setup_chroma({ default_color = "#7cd5ff" })
+end)
+
 -- ── Color parsing & formatting ───────────────────────────────────────────────
 
 test("color parser supports 0x-prefixed RGB and ARGB hex", function()
@@ -344,6 +365,52 @@ test("color parser folds parenthesized rgb rgba and argb into regular formats", 
 	assert_eq("rgba", rgba_matches[2].format)
 end)
 
+test("color parser requires a hex prefix and rejects 0-1 float tuples", function()
+	local color = require("chroma.color")
+
+	assert_eq(nil, color.parse("add"), "a word made of hex letters is not a color")
+	assert_eq(nil, color.parse("123"), "a plain number is not a color")
+	assert_eq({ r = 170, g = 221, b = 221, a = 1 }, color.parse("#add"))
+	assert_eq(nil, color.parse("Color(0.5, 0.5, 0.5, 1)"), "0-1 float channels are not bytes")
+	assert_eq(nil, color.parse("vec3(0.5, 0.5, 0.5)"))
+	assert_eq(nil, color.parse("Color(1, 1, 1, 0.5)"), "0/1 integer channels use the 0-1 scale")
+	assert_eq(nil, color.parse("Vector3(1, 0, 0)"))
+
+	local black, black_fmt = color.parse("(0, 0, 0, 0.5)")
+	assert_eq({ r = 0, g = 0, b = 0, a = 0.5 }, black, "integer channels with a fractional alpha stay RGBA")
+	assert_eq("rgba", black_fmt)
+
+	assert_eq("#000000", color.contrast("#4fa5e8"), "black text has more contrast on a mid-tone blue")
+	assert_eq("#ffffff", color.contrast("#1e3a5f"))
+end)
+
+test("color search matches whole tokens only", function()
+	local color = require("chroma.color")
+	local function texts(line)
+		local result = {}
+		for _, match in ipairs(color.find_all(line)) do
+			result[#result + 1] = match.text
+		end
+		return result
+	end
+
+	assert_eq({}, texts("#feed-list { margin: 0 }"), "CSS id selector")
+	assert_eq({}, texts("<p>it&#039;s</p>"), "HTML entity")
+	assert_eq({}, texts("local is_red = colors.red or red_button"), "identifiers")
+	assert_eq({}, texts("--color-red: 1; #red { } $red @red"), "selectors and variables")
+	assert_eq({}, texts("see page.html#abc"), "URL fragment")
+	assert_eq({ "#FFF", "red", "#ff0000" }, texts('a { color:#FFF; border: red; } x = "#ff0000"'))
+end)
+
+test("color search finds colors nested in other calls with their prefix", function()
+	local color = require("chroma.color")
+	local matches = color.find_all("background: linear-gradient(rgb(255, 0, 0), rgba(0, 0, 255, 0.5));")
+	assert_eq(2, #matches)
+	assert_eq("rgb(255, 0, 0)", matches[1].text)
+	assert_eq("rgba(0, 0, 255, 0.5)", matches[2].text)
+	assert_eq(nil, matches[2].replace_mode, "built-in color functions are replaced with their prefix")
+end)
+
 -- ── Replacement in the source buffer ─────────────────────────────────────────
 
 test("prefixed tuple replacement preserves the original prefix", function()
@@ -362,6 +429,54 @@ test("prefixed tuple replacement preserves the original prefix", function()
 	picker:confirm()
 
 	assert_eq("fg = Color(1, 2, 3, 0.5)", line_of(buf))
+end)
+
+test("bare tuples keep their parentheses when replaced", function()
+	local chroma = setup_chroma()
+	local buf = edit_lines({ "x = (217, 217, 217, 1)" }, "217")
+	local state = chroma.open_under_cursor()
+	assert_eq("args", state.target.replace_mode)
+	state:set_color("#ff0000")
+	assert_eq("x = (255, 0, 0, 1)", line_of(buf))
+	state:confirm()
+	assert_eq("x = (255, 0, 0, 1)", line_of(buf))
+
+	-- A bare 3-tuple is not a color, so a bare tuple keeps its 4 values.
+	buf = edit_lines({ "local c = (217, 217, 217, 0.5)" }, "217")
+	state = chroma.open_under_cursor()
+	assert_eq({ "rgba" }, state:formats())
+	state:set_color("#ff000080")
+	capture_notify(function() state:cycle_format(-1) end)
+	state:confirm()
+	assert_eq("local c = (255, 0, 0, 0.5)", line_of(buf))
+	vim.api.nvim_win_set_cursor(0, { 1, 11 })
+	assert_true(require("chroma.state").locate_cursor_target() ~= nil, "the tuple must stay detectable")
+end)
+
+test("wrapper targets only switch between formats with the same argument order", function()
+	local chroma = setup_chroma()
+	local buf = edit_lines({ "fg = Color(255, 128, 0, 1)" }, "Color")
+	local state = chroma.open_under_cursor()
+	assert_eq({ "rgb", "rgba" }, state:formats())
+	state:set_color("#ff0000")
+	for _ = 1, 4 do
+		state:cycle_format(-1)
+		flush()
+		local text = line_of(buf)
+		assert_true(text:match("^fg = Color%(%d+, %d+, %d+[%d., ]*%)$") ~= nil, "unexpected wrapper text: " .. text)
+	end
+	state:set_color("#00ff00", "hex")
+	flush()
+	assert_true(state.format == "rgb" or state.format == "rgba", "an incompatible format must be ignored")
+	assert_eq(nil, line_of(buf):find("#", 1, true), "hex must not be written into the wrapper")
+	state:cancel()
+
+	edit_lines({ "c = make_color(0.3, 255, 255, 255)" }, "make_color")
+	state = chroma.open_under_cursor()
+	assert_eq({ "argb" }, state:formats())
+	state:cycle_format(1)
+	assert_eq("argb", state.format)
+	state:cancel()
 end)
 
 -- ── Picker window ────────────────────────────────────────────────────────────
