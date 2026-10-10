@@ -591,10 +591,31 @@ local function tuple_alpha_is_usable(kind, parts, indexes)
 	return kind ~= "unit" or tuple_rgb_looks_color_like(parts, indexes)
 end
 
+-- Return true when the raw RGB values use a 0-1 float scale, as in shader or
+-- engine code (`vec3(0.5, 0.5, 0.5)`, `Color(1, 1, 1, 0.5)`): every value
+-- lies in [0, 1] and at least one is above 0.  Byte colors made only of 0 and
+-- 1 values are practically never meant.  The picker writes RGB back as 0-255
+-- bytes, so such tuples are not treated as colors at all.  All-zero RGB is
+-- black on both scales and stays a color.
+local function uses_unit_scale(values)
+	local above_zero = false
+	for _, raw in ipairs(values) do
+		local number, is_percent = parse_strict_number(raw)
+		if not number or is_percent or number < 0 or number > 1 then
+			return false
+		end
+		above_zero = above_zero or number > 0
+	end
+	return above_zero
+end
+
 -- Shared implementation: parse three raw string values as RGB components,
 -- combine with the already-parsed alpha, normalise, and return under the
 -- regular function-call format family (`rgba` / `argb`).
 local function build_color_tuple(r_raw, g_raw, b_raw, a, fmt)
+	if uses_unit_scale({ r_raw, g_raw, b_raw }) then
+		return nil
+	end
 	local r = parse_tuple_rgb_component(r_raw)
 	local g = parse_tuple_rgb_component(g_raw)
 	local b = parse_tuple_rgb_component(b_raw)
@@ -656,7 +677,7 @@ local function parse_prefixed_tuple(args)
 	end
 
 	local parts = split_args(args)
-	if #parts ~= 3 or not tuple_rgb_looks_color_like(parts, { 1, 2, 3 }) then
+	if #parts ~= 3 or not tuple_rgb_looks_color_like(parts, { 1, 2, 3 }) or uses_unit_scale(parts) then
 		return nil
 	end
 	local r = parse_tuple_rgb_component(parts[1])
