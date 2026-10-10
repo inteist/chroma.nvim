@@ -6,6 +6,8 @@
 ---
 ---Hue and HSL saturation/lightness are kept as floats next to the 8-bit RGB
 ---color, so slider steps that round to the same RGB value are not lost.
+---The target range is tracked with an extmark, so the live preview keeps
+---writing to the right place when other text on the line moves.
 
 local color = require("chroma.color")
 local store = require("chroma.store")
@@ -17,6 +19,8 @@ local util = require("chroma.util")
 local notify = util.notify
 
 local preview_ns = vim.api.nvim_create_namespace("chroma_preview")
+local target_ns = vim.api.nvim_create_namespace("chroma_target")
+
 ---Formats that can replace the arguments of a wrapper call such as
 ---`Color(r, g, b, a)` without changing the argument order.  A bare tuple keeps
 ---its detected format (see `State:formats()`).
@@ -215,6 +219,13 @@ end
 ---@return number
 local function clamp(value, min, max) return math.max(min, math.min(max, value)) end
 
+---@param buf number?
+local function clear_preview(buf)
+	if buf and vim.api.nvim_buf_is_valid(buf) then
+		vim.api.nvim_buf_clear_namespace(buf, preview_ns, 0, -1)
+	end
+end
+
 -- ── State class ──────────────────────────────────────────────────────────────
 
 ---@class ChromaState
@@ -235,6 +246,7 @@ local function clamp(value, min, max) return math.max(min, math.min(max, value))
 ---@field insert_on_confirm boolean
 ---@field live_preview boolean
 ---@field win ChromaWindow?
+---@field insert_mark number? Extmark of the insert position when there is no target.
 ---@field preview fun()
 local State = {}
 State.__index = State
@@ -267,6 +279,7 @@ function State.new(opts)
 	}, State)
 
 	self.preview = util.throttle(function() self:sync_editor_preview() end, 16)
+	self:track_target()
 
 	return self
 end
@@ -548,6 +561,100 @@ function State:cycle_format(delta)
 	self:set_format(formats[next_index])
 end
 
+-- ── Target tracking ──────────────────────────────────────────────────────────
+
+---Track the target range (or, without a target, the insert position) with an
+---extmark and remember the buffer state.
+function State:track_target()
+	local target = self.target
+	if not target then
+		self:track_insert_position()
+		return
+	end
+	if not vim.api.nvim_buf_is_valid(target.buf) then
+		return
+	end
+	local ok, mark = pcall(vim.api.nvim_buf_set_extmark, target.buf, target_ns, target.row, target.start_col, {
+		end_row = target.row,
+		end_col = target.end_col,
+		right_gravity = false,
+		end_right_gravity = true,
+	})
+	if ok then
+		target.mark = mark
+	end
+	target.was_modified = vim.bo[target.buf].modified
+	target.tick = vim.api.nvim_buf_get_changedtick(target.buf)
+end
+
+---Return the current target range, or nil when the target text was deleted.
+---@return number? row
+---@return number? start_col
+---@return number? end_col
+function State:target_range()
+	local target = self.target
+	if not (target and target.mark and vim.api.nvim_buf_is_valid(target.buf)) then
+		return nil
+	end
+	local mark = vim.api.nvim_buf_get_extmark_by_id(target.buf, target_ns, target.mark, { details = true })
+	local details = mark[3]
+	-- Deleting the target text leaves an empty range; deleting its line leaves
+	-- an empty range at the start of the next line.  The picker's own writes
+	-- never empty the range, so an empty range means the target is gone.
+	if not (mark[1] and details and details.end_row == mark[1]) or details.end_col <= mark[2] then
+		return nil
+	end
+	return mark[1], mark[2], details.end_col
+end
+
+---Track the cursor position that confirm inserts at, so it follows edits.
+function State:track_insert_position()
+	if not vim.api.nvim_buf_is_valid(self.source_buf) then
+		return
+	end
+	local row, col = self.source_pos[1] - 1, self.source_pos[2]
+	local ok, mark = pcall(vim.api.nvim_buf_set_extmark, self.source_buf, target_ns, row, col, { invalidate = true })
+	if ok then
+		self.insert_mark = mark
+	end
+end
+
+---Return the insert position, or nil when its line was deleted.
+---@return number? row
+---@return number? col
+function State:insert_position()
+	if not (self.insert_mark and vim.api.nvim_buf_is_valid(self.source_buf)) then
+		return nil
+	end
+	local mark = vim.api.nvim_buf_get_extmark_by_id(self.source_buf, target_ns, self.insert_mark, { details = true })
+	if not mark[1] or (mark[3] and mark[3].invalid) then
+		return nil
+	end
+	return mark[1], mark[2]
+end
+
+---Replace the target text.
+---@param text string
+---@return boolean wrote Whether the buffer changed.
+function State:write_target(text)
+	local target = self.target
+	local row, start_col, end_col = self:target_range()
+	if not (row and vim.bo[target.buf].modifiable) then
+		return false
+	end
+	local ok, current = pcall(vim.api.nvim_buf_get_text, target.buf, row, start_col, row, end_col, {})
+	if ok and current[1] == text then
+		return false
+	end
+	if vim.api.nvim_buf_get_changedtick(target.buf) ~= target.tick then
+		-- Something else edited the buffer since the last write of the picker.
+		target.foreign = true
+	end
+	ok = pcall(vim.api.nvim_buf_set_text, target.buf, row, start_col, row, end_col, { text })
+	target.tick = vim.api.nvim_buf_get_changedtick(target.buf)
+	return ok
+end
+
 -- ── Editor preview ───────────────────────────────────────────────────────────
 
 ---Synchronise the inline preview in the source/target buffer.
@@ -555,79 +662,92 @@ function State:sync_editor_preview()
 	if self.closed then
 		return
 	end
-
-	-- Branch 1: target exists in the source buffer — update the replacement
-	-- region in-place and show a colour swatch extmark after it.
-	local target = self.target
-	if target and vim.api.nvim_buf_is_valid(target.buf) then
-		vim.api.nvim_buf_clear_namespace(target.buf, preview_ns, 0, -1)
-		local text = self:replacement_text()
-		if self.live_preview and vim.bo[target.buf].modifiable then
-			pcall(
-				vim.api.nvim_buf_set_text,
-				target.buf,
-				target.row,
-				target.start_col,
-				target.row,
-				target.end_col,
-				{ text }
-			)
-			target.end_col = target.start_col + #text
-		end
-		local extmark_col = target.end_col + (target.replace_suffix_len or 0)
-		pcall(vim.api.nvim_buf_set_extmark, target.buf, preview_ns, target.row, extmark_col, {
-			virt_text = {
-				{
-					"  " .. color.to_hex(self.color, self.color.a < 1) .. "  ",
-					hl.live_swatch_hl(self.color, true, "Editor"),
-				},
-			},
-			virt_text_pos = "inline",
-			hl_mode = "combine",
-		})
-		return
-	end
-
-	-- Branch 2: no target — show a virtual text swatch at the cursor
-	-- position in the source buffer as a "detached" preview.
-	if vim.api.nvim_buf_is_valid(self.source_buf) then
-		vim.api.nvim_buf_clear_namespace(self.source_buf, preview_ns, 0, -1)
-		pcall(vim.api.nvim_buf_set_extmark, self.source_buf, preview_ns, self.source_pos[1] - 1, self.source_pos[2], {
-			virt_text = {
-				{ "  " .. self:current_text() .. "  ", hl.live_swatch_hl(self.color, true, "Source") },
-			},
-			virt_text_pos = "inline",
-			hl_mode = "combine",
-		})
+	if self.target then
+		self:preview_target()
+	else
+		self:preview_cursor()
 	end
 end
 
----Clear all inline previews from the source and target buffers.
-function State:clear_editor_preview()
-	if self.target and vim.api.nvim_buf_is_valid(self.target.buf) then
-		vim.api.nvim_buf_clear_namespace(self.target.buf, preview_ns, 0, -1)
+---Write the live replacement and show a swatch after the target.
+---
+---Opening the picker does not touch the text: the replacement is written
+---only after the user changed the color or the format.
+function State:preview_target()
+	local target = self.target
+	if not vim.api.nvim_buf_is_valid(target.buf) then
+		return
 	end
-	if vim.api.nvim_buf_is_valid(self.source_buf) then
-		vim.api.nvim_buf_clear_namespace(self.source_buf, preview_ns, 0, -1)
+	clear_preview(target.buf)
+	if self.live_preview and self.changed and self:write_target(self:replacement_text()) then
+		target.written = true
+	end
+	local row, _, end_col = self:target_range()
+	if row then
+		self:show_swatch(
+			target.buf,
+			row,
+			end_col + (target.replace_suffix_len or 0),
+			color.to_hex(self.color, self.color.a < 1)
+		)
+	end
+end
+
+---Show the text that confirm will insert at the cursor position.
+function State:preview_cursor()
+	if not (self.insert_on_confirm and vim.api.nvim_buf_is_valid(self.source_buf)) then
+		return
+	end
+	clear_preview(self.source_buf)
+	local row, col = self:insert_position()
+	if row then
+		self:show_swatch(self.source_buf, row, col, self:current_text())
+	end
+end
+
+---Show `text` on the current color as inline virtual text.
+---@param buf number
+---@param row number
+---@param col number
+---@param text string
+function State:show_swatch(buf, row, col, text)
+	pcall(vim.api.nvim_buf_set_extmark, buf, preview_ns, row, col, {
+		virt_text = { { "  " .. text .. "  ", hl.live_swatch_hl(self.color, true, "Editor") } },
+		virt_text_pos = "inline",
+		hl_mode = "combine",
+	})
+end
+
+---Remove the inline previews and stop tracking the target.
+function State:end_session()
+	clear_preview(self.target and self.target.buf)
+	clear_preview(self.source_buf)
+	local target = self.target
+	if target and target.mark and vim.api.nvim_buf_is_valid(target.buf) then
+		pcall(vim.api.nvim_buf_del_extmark, target.buf, target_ns, target.mark)
+	end
+	if self.insert_mark and vim.api.nvim_buf_is_valid(self.source_buf) then
+		pcall(vim.api.nvim_buf_del_extmark, self.source_buf, target_ns, self.insert_mark)
 	end
 end
 
 ---Restore the original text in the target buffer (undo live preview).
+---
+---When the buffer was unmodified before the picker opened and only the
+---picker changed it, the buffer is marked unmodified again.
 function State:restore_original()
 	local target = self.target
-	if not (target and self.changed and vim.api.nvim_buf_is_valid(target.buf)) then
+	if not (target and target.written) then
 		return
 	end
-	if vim.bo[target.buf].modifiable then
-		pcall(
-			vim.api.nvim_buf_set_text,
-			target.buf,
-			target.row,
-			target.start_col,
-			target.row,
-			target.end_col,
-			{ target.original_text }
-		)
+	self:write_target(target.original_text)
+	local row, start_col, end_col = self:target_range()
+	if not row or target.foreign or target.was_modified then
+		return
+	end
+	local ok, text = pcall(vim.api.nvim_buf_get_text, target.buf, row, start_col, row, end_col, {})
+	if ok and text[1] == target.original_text and vim.api.nvim_buf_get_changedtick(target.buf) == target.tick then
+		vim.bo[target.buf].modified = false
 	end
 end
 
@@ -639,41 +759,34 @@ function State:confirm()
 	-- leaving the wrapper (e.g. `Color(...)`) intact in the source buffer.
 	local text = self:replacement_text()
 	self.closed = true
-	if self.target and vim.api.nvim_buf_is_valid(self.target.buf) and vim.bo[self.target.buf].modifiable then
-		pcall(
-			vim.api.nvim_buf_set_text,
-			self.target.buf,
-			self.target.row,
-			self.target.start_col,
-			self.target.row,
-			self.target.end_col,
-			{ text }
-		)
-		self.target.end_col = self.target.start_col + #text
-	end
-	self:clear_editor_preview()
-	if
-		not self.target
-		and self.insert_on_confirm
+	-- Set when the text that confirm would replace (or the line it would
+	-- insert into) was deleted while the picker was open.
+	local lost = false
+	if self.target then
+		lost = self:target_range() == nil
+		self:write_target(text)
+	elseif
+		self.insert_on_confirm
 		and vim.api.nvim_buf_is_valid(self.source_buf)
 		and vim.bo[self.source_buf].modifiable
 	then
-		pcall(
-			vim.api.nvim_buf_set_text,
-			self.source_buf,
-			self.source_pos[1] - 1,
-			self.source_pos[2],
-			self.source_pos[1] - 1,
-			self.source_pos[2],
-			{ text }
-		)
+		local row, col = self:insert_position()
+		lost = row == nil
+		if row then
+			pcall(vim.api.nvim_buf_set_text, self.source_buf, row, col, row, col, { text })
+		end
 	end
+	self:end_session()
 	store.add_recent(self.color)
 	if self.win then
 		self.win:close()
 	end
 	current_state = nil
-	notify("Applied " .. text)
+	if lost then
+		notify("The target text was deleted, so Chroma did not write " .. text, "warn")
+	else
+		notify("Applied " .. text)
+	end
 end
 
 ---Cancel the picker: restore original text, close window.
@@ -681,7 +794,7 @@ end
 function State:cancel(close_window)
 	self.closed = true
 	self:restore_original()
-	self:clear_editor_preview()
+	self:end_session()
 	if close_window ~= false and self.win then
 		self.win:close()
 	end
