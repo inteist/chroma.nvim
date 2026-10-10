@@ -118,7 +118,7 @@ end
 ---@return DotconfigColor? parsed
 ---@return string? fmt
 local function parse_seed(value, fallback_format)
-	local parsed, fmt, err = color.parse(value)
+	local parsed, fmt, err = color.parse_input(value)
 	if not parsed then
 		notify(err or "Could not parse color", "error")
 		return nil, nil
@@ -149,7 +149,7 @@ local function default_seed()
 	if recent then
 		return recent, recent_fmt
 	end
-	return color.parse(config.default_color), config.default_format
+	return color.parse_input(config.default_color), config.default_format
 end
 
 ---Resolve the initial color, format, and target from open options.
@@ -218,12 +218,12 @@ State.__index = State
 ---@return ChromaState
 function State.new(opts)
 	local initial, fmt, target = resolve_initial(opts)
-	initial = initial or color.parse(config.default_color)
+	initial = color.normalize(initial or color.parse_input(config.default_color))
 
 	local initial_hsv = color.to_hsv(initial)
 	local initial_field = geo.color_field_position(initial)
 	local self = setmetatable({
-		color = color.normalize(initial),
+		color = initial,
 		format = fmt or config.default_format,
 		target = target,
 		source_buf = vim.api.nvim_get_current_buf(),
@@ -400,7 +400,9 @@ end
 ---@param opts? { hue?: number, field_x?: number, field_y?: number }
 function State:set_color(value, fmt, opts)
 	opts = opts or {}
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+	-- Strings come from callers (palette, API), not from buffer detection, so
+	-- hex digits without `#` are accepted.
+	local parsed = type(value) == "table" and color.normalize(value) or color.parse_input(value)
 	if not parsed then
 		notify("Could not parse color", "error")
 		return
@@ -627,7 +629,7 @@ function State:prompt_value()
 		if not value or vim.trim(value) == "" then
 			return
 		end
-		local parsed, fmt, err = color.parse(value)
+		local parsed, fmt, err = color.parse_input(value)
 		if not parsed then
 			notify(err or "Could not parse color", "error")
 			return
@@ -690,6 +692,12 @@ M.get_config = get_config
 
 ---Configure the state module.
 ---@param opts? table
-function M.setup(opts) config = vim.tbl_deep_extend("force", config, opts or {}) end
+function M.setup(opts)
+	config = vim.tbl_deep_extend("force", config, opts or {})
+	if not color.parse_input(config.default_color or "") then
+		notify(("Invalid default_color %q; Chroma uses #7cd5ff"):format(tostring(config.default_color)), "warn")
+		config.default_color = "#7cd5ff"
+	end
+end
 
 return M
