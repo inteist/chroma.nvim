@@ -19,6 +19,11 @@ local M = {}
 ---Highlight namespace attached to every Chroma window.
 M.ns = vim.api.nvim_create_namespace("chroma_ui")
 
+---Highlight namespace attached to the source window while the picker is open.
+---It only holds the editor swatch group, so a color change redraws the source
+---window and not every other window.
+M.editor_ns = vim.api.nvim_create_namespace("chroma_editor")
+
 ---A window namespace replaces 'winhighlight', so the namespace maps the
 ---built-in groups that Chroma windows draw with.
 local WINDOW_GROUPS = {
@@ -110,6 +115,8 @@ function M.set_highlights()
 	theme("ChromaFooterKey", { fg = muted, bg = bg, bold = true })
 	theme("ChromaFooterDesc", { fg = "#666666", bg = bg })
 	theme("ChromaBackdrop", { bg = "#000000" })
+	-- Shown where the source buffer is visible in other windows.
+	theme("ChromaEditorSwatch", { link = "ChromaActive" })
 
 	for from, to in pairs(WINDOW_GROUPS) do
 		pcall(vim.api.nvim_set_hl, M.ns, from, { link = to })
@@ -158,6 +165,26 @@ function M.live_swatch_hl(value, text, name)
 	local hex = color.to_hex(parsed, false)
 	local group = "ChromaLiveSwatch" .. (name or "Current") .. (text and "Text" or "")
 	set_cached(M.ns, group, text and { fg = color.contrast(parsed), bg = hex, bold = true } or { fg = hex, bg = hex })
+	return group
+end
+
+---Highlight group for the swatch shown in the source buffer.
+---
+---With `M.editor_ns`, the live color is `ChromaEditorSwatch` in that
+---namespace, and other windows of the buffer show the global theme group of
+---the same name.  Without it (the source window has its own namespace), the
+---live color goes into the global `ChromaEditorSwatchLive`, so the user's
+---`ChromaEditorSwatch` definition is never changed.
+---@param value string|DotconfigColor
+---@param ns number `M.editor_ns` when the source window uses it, else 0.
+---@return string hl_group
+function M.editor_swatch_hl(value, ns)
+	local parsed = to_color(value)
+	if not parsed then
+		return "ChromaMuted"
+	end
+	local group = ns == M.editor_ns and "ChromaEditorSwatch" or "ChromaEditorSwatchLive"
+	set_cached(ns, group, { fg = color.contrast(parsed), bg = color.to_hex(parsed, false), bold = true })
 	return group
 end
 

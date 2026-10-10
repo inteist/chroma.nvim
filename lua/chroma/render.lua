@@ -560,6 +560,9 @@ function M.show(state)
 		end,
 	})
 	state.win:show()
+	-- After the picker took focus, so `WinLeave` handlers of the source window
+	-- (for example a 'winhighlight' for inactive windows) have already run.
+	state:attach_editor_highlights()
 	render(state)
 	state:sync_editor_preview()
 end

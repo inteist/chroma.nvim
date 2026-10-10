@@ -246,6 +246,7 @@ end
 ---@field insert_on_confirm boolean
 ---@field live_preview boolean
 ---@field win ChromaWindow?
+---@field editor_ns_win number? Source window that uses `highlights.editor_ns`.
 ---@field insert_mark number? Extmark of the insert position when there is no target.
 ---@field preview fun()
 local State = {}
@@ -712,14 +713,50 @@ end
 ---@param text string
 function State:show_swatch(buf, row, col, text)
 	pcall(vim.api.nvim_buf_set_extmark, buf, preview_ns, row, col, {
-		virt_text = { { "  " .. text .. "  ", hl.live_swatch_hl(self.color, true, "Editor") } },
+		virt_text = { { "  " .. text .. "  ", self:editor_swatch_hl() } },
 		virt_text_pos = "inline",
 		hl_mode = "combine",
 	})
 end
 
+---Swatch group for the source buffer, defined in the namespace that the
+---source window uses.
+---@return string hl_group
+function State:editor_swatch_hl() return hl.editor_swatch_hl(self.color, self.editor_ns_win and hl.editor_ns or 0) end
+
+---Give the source window the editor highlight namespace for this session.
+---
+---A change of a global highlight group redraws every window on the screen;
+---a change in this namespace redraws only the source window.  A window that
+---already has a namespace (from 'winhighlight' or a plugin) keeps it, and
+---the swatch then uses the global group.
+function State:attach_editor_highlights()
+	local win = self.source_win
+	if not vim.api.nvim_win_is_valid(win) or vim.api.nvim_get_hl_ns({ winid = win }) ~= -1 then
+		return
+	end
+	vim.api.nvim_win_set_hl_ns(win, hl.editor_ns)
+	self.editor_ns_win = win
+end
+
+---Remove the editor highlight namespace from the source window.
+function State:detach_editor_highlights()
+	local win = self.editor_ns_win
+	self.editor_ns_win = nil
+	if not (win and vim.api.nvim_win_is_valid(win)) or vim.api.nvim_get_hl_ns({ winid = win }) ~= hl.editor_ns then
+		return
+	end
+	vim.api.nvim_win_set_hl_ns(win, -1)
+	-- A 'winhighlight' set during the session was hidden by the namespace.
+	local winhighlight = vim.wo[win].winhighlight
+	if winhighlight ~= "" then
+		vim.wo[win].winhighlight = winhighlight
+	end
+end
+
 ---Remove the inline previews and stop tracking the target.
 function State:end_session()
+	self:detach_editor_highlights()
 	clear_preview(self.target and self.target.buf)
 	clear_preview(self.source_buf)
 	local target = self.target
