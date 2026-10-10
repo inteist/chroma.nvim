@@ -22,10 +22,45 @@ local function format_complete(arg_lead)
 	return vim.tbl_filter(function(fmt) return vim.startswith(fmt, arg_lead) end, color.formats)
 end
 
+---Focus the open picker instead of stacking a second one on top of it.
+---
+---`value` switches the picker to its own format unless `fmt` is given, as a
+---new picker and the picker's `i` prompt do.  `set_color()` ignores a format
+---that the target cannot take.
+---@param value? string Color to load into the open picker.
+---@param fmt? string Format for `value`.
+---@return ChromaState?
+local function focus_open_picker(value, fmt)
+	local active = state_mod.current()
+	if not (active and active:is_open()) then
+		return nil
+	end
+	active.win:focus()
+	if not value then
+		util.notify("Chroma is already open")
+		return active
+	end
+	local parsed, detected, err = color.parse_input(value)
+	if parsed then
+		active:set_color(parsed, fmt or detected)
+	else
+		util.notify(err or "Could not parse color", "error")
+	end
+	return active
+end
+
 ---Open the interactive color picker.
+---
+---When a picker is already open, it gets focus, `opts.value` is loaded into
+---it, and no second picker opens.
 ---@param opts? table
 function M.open(opts)
-	local state = state_mod.State.new(opts or {})
+	opts = opts or {}
+	local active = focus_open_picker(opts.value, opts.format)
+	if active then
+		return active
+	end
+	local state = state_mod.State.new(opts)
 	render.show(state)
 	return state
 end
@@ -48,6 +83,10 @@ end
 ---Open the picker for the color under the cursor or visual selection only.
 ---@param opts? table
 function M.open_under_cursor(opts)
+	local active = focus_open_picker()
+	if active then
+		return active
+	end
 	opts = opts or {}
 	local target = opts.selection and state_mod.locate_visual_target() or state_mod.locate_cursor_target()
 	if not target then
