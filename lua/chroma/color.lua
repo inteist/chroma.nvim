@@ -705,15 +705,17 @@ local function parse_hsv(args)
 	return M.from_hsv(h, s, v, a), "hsv"
 end
 
----Return the inner argument span for an arbitrary prefixed parenthesised
----RGB/RGBA/ARGB tuple. Built-in colour functions (`rgba(...)`,
+---Return the inner argument span for an RGB/RGBA/ARGB tuple that is not a
+---built-in colour function. Built-in colour functions (`rgba(...)`,
 ---`argb(...)`, etc.) own their prefix as part of the format, but
----language-specific wrappers like
----`Color(...)` or `make_color(...)` should keep the wrapper and replace only
----the numeric colour arguments.
+---language-specific wrappers like `Color(...)` or `make_color(...)` and bare
+---tuples like `(255, 255, 255, 0.8)` keep the wrapper or the parentheses, and
+---only the numeric colour arguments are replaced.  `bare` is true for a
+---tuple without a name.
 ---@param value string
 ---@param fmt? string
----@return table? span 0-based `{ start_col, end_col }` relative to `value`.
+---@return { start_col: number, end_col: number, mode: string, suffix_len: number, bare: boolean }? span
+---0-based columns relative to `value`.
 function M.replacement_span(value, fmt)
 	if fmt and fmt ~= "rgb" and fmt ~= "rgba" and fmt ~= "argb" then
 		return nil
@@ -721,10 +723,11 @@ function M.replacement_span(value, fmt)
 
 	local text = trim(value)
 	local name = text:match("^([%a_][%w_%.:]*)%s*%b()$")
-	if not (name and name:match("[%w_]$")) then
-		return nil
-	end
-	if named_paren_formats[name:lower()] then
+	if name then
+		if not name:match("[%w_]$") or named_paren_formats[name:lower()] then
+			return nil
+		end
+	elseif not text:match("^%b()$") then
 		return nil
 	end
 
@@ -737,6 +740,7 @@ function M.replacement_span(value, fmt)
 		end_col = #text - 1,
 		mode = "args",
 		suffix_len = 1,
+		bare = name == nil,
 	}
 end
 
