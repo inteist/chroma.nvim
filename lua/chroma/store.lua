@@ -12,6 +12,10 @@ local config = {
 
 local cache ---@type table?
 
+---True after the palette file failed to load: saving would replace the
+---user's data with defaults, so the store keeps changes in memory only.
+local save_disabled = false
+
 local default_data = {
 	version = 1,
 	recents = {},
@@ -38,6 +42,9 @@ local function now() return os.time() end
 
 local function deepcopy(value) return vim.deepcopy(value) end
 
+---Read and decode the palette file.
+---@return table? data Decoded data, or nil when the file is missing, empty or broken.
+---@return string? err Set when the file exists but cannot be read or decoded.
 local function read_json(path)
 	if vim.uv.fs_stat(path) == nil then
 		return nil
@@ -45,14 +52,18 @@ local function read_json(path)
 
 	local ok, lines = pcall(vim.fn.readfile, path)
 	if not ok then
-		return nil
+		return nil, "Chroma could not read " .. path
 	end
 
-	local ok_decode, decoded = pcall(vim.json.decode, table.concat(lines, "\n"))
+	local text = table.concat(lines, "\n")
+	if vim.trim(text) == "" then
+		return nil
+	end
+	local ok_decode, decoded = pcall(vim.json.decode, text)
 	if ok_decode and type(decoded) == "table" then
 		return decoded
 	end
-	return nil
+	return nil, "Chroma could not parse " .. path
 end
 
 local function write_json(path, data)
@@ -205,6 +216,7 @@ end
 function M.setup(opts)
 	config = vim.tbl_deep_extend("force", config, opts or {})
 	cache = nil
+	save_disabled = false
 end
 
 ---Return the palette JSON path used by the store.
@@ -212,18 +224,38 @@ end
 function M.path() return config.path end
 
 ---Load palette data from disk, creating an in-memory default model when needed.
+---
+---When the file exists but cannot be read or decoded, the store copies it to
+---`<path>.bak`, reports the error, and stops saving for this session, so the
+---user's file is never replaced with the defaults.
 ---@return table
 function M.load()
 	if cache then
 		return cache
 	end
-	cache = normalize_data(read_json(config.path) or default_data)
+	local data, err = read_json(config.path)
+	if err then
+		save_disabled = true
+		local backup = config.path .. ".bak"
+		local copied = vim.uv.fs_copyfile(config.path, backup)
+		notify(
+			("%s. Chroma will not save colors in this session. Correct the file and restart Neovim.%s"):format(
+				err,
+				copied and (" A copy is in " .. backup .. ".") or ""
+			),
+			"error"
+		)
+	end
+	cache = normalize_data(data or default_data)
 	return cache
 end
 
 ---Persist the current palette model to disk.
----@return boolean
+---@return boolean saved False when saving is off for this session or failed.
 function M.save()
+	if save_disabled then
+		return false
+	end
 	return write_json(config.path, M.load())
 end
 
