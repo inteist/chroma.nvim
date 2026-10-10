@@ -327,6 +327,7 @@ end
 ---@param value string|DotconfigColor
 ---@param label? string
 ---@return table? entry
+---@return boolean? saved False when the change could not be written to disk.
 function M.add_to_palette(palette_name, value, label)
 	palette_name = vim.trim(palette_name or "")
 	if palette_name == "" then
@@ -348,27 +349,27 @@ function M.add_to_palette(palette_name, value, label)
 	}
 	remove_duplicate(palette.colors, color_key(entry))
 	table.insert(palette.colors, 1, entry)
-	M.save()
-	return entry
+	return entry, M.save()
 end
 
 ---Remove an item returned from `items()`.
 ---@param item table
----@return boolean
+---@return boolean removed
+---@return boolean? saved False when the change could not be written to disk.
 function M.remove(item)
 	local list, index = locate(M.load(), item)
 	if not list then
 		return false
 	end
 	table.remove(list, index)
-	M.save()
-	return true
+	return true, M.save()
 end
 
 ---Move a palette/recent item to a different palette.
 ---@param item table Picker item returned by `items()`.
 ---@param new_palette string New palette name.
----@return boolean
+---@return boolean moved
+---@return boolean? saved False when the change could not be written to disk.
 function M.move_to_palette(item, new_palette)
 	new_palette = vim.trim(new_palette or "")
 	if new_palette == "" then
@@ -387,7 +388,22 @@ function M.move_to_palette(item, new_palette)
 	remove_duplicate(dest.colors, color_key(entry))
 	table.insert(dest.colors, 1, entry)
 
-	M.save()
+	return true, M.save()
+end
+
+---Set the label of an item in `data` without saving.
+---@param data table
+---@param item table
+---@param label string?
+---@return boolean
+local function set_label(data, item, label)
+	local list, index = locate(data, item)
+	if not list then
+		return false
+	end
+	local clean_label = vim.trim(label or "")
+	list[index].label = clean_label ~= "" and clean_label or nil
+	list[index].used_at = now()
 	return true
 end
 
@@ -397,17 +413,28 @@ end
 ---the palette picker possible without editing the JSON file by hand.
 ---@param item table Picker item returned by `items()`.
 ---@param label string? New display label. Empty string clears the label.
----@return boolean
+---@return boolean renamed
+---@return boolean? saved False when the change could not be written to disk.
 function M.rename(item, label)
-	local list, index = locate(M.load(), item)
-	if not list then
+	if not set_label(M.load(), item, label) then
 		return false
 	end
-	local clean_label = vim.trim(label or "")
-	list[index].label = clean_label ~= "" and clean_label or nil
-	list[index].used_at = now()
-	M.save()
-	return true
+	return true, M.save()
+end
+
+---Rename several items and write the file once.
+---@param changes { item: table, label: string }[]
+---@return number renamed
+---@return boolean saved False when the changes could not be written to disk.
+function M.rename_many(changes)
+	local data = M.load()
+	local renamed = 0
+	for _, change in ipairs(changes) do
+		if set_label(data, change.item, change.label) then
+			renamed = renamed + 1
+		end
+	end
+	return renamed, renamed == 0 or M.save()
 end
 
 ---Return a flat, picker-friendly list of recent and palette colors.

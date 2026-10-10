@@ -17,6 +17,18 @@ function M.notify(message, level)
 	vim.notify(message, vim.log.levels[level_name] or vim.log.levels.INFO, { title = "Color Picker" })
 end
 
+---Report a palette change, and warn when the store could not write it to disk.
+---@param message string Message for a saved change, for example "Saved 2 palette labels".
+---@param saved boolean? The `saved` result of the store call.
+---@param unsaved? string Message for a change that was not saved; defaults to `message`.
+function M.notify_saved(message, saved, unsaved)
+	if saved == false then
+		M.notify((unsaved or message) .. " for this session only. Chroma could not write the palette file.", "warn")
+	else
+		M.notify(message)
+	end
+end
+
 ---Copy a value to both the system clipboard (`+`) and the unnamed register.
 ---@param value string
 function M.copy_to_clipboard(value)
