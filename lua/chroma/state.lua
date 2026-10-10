@@ -651,8 +651,9 @@ function State:prompt_save_palette()
 			prompt = "Color label (optional)",
 			default = self:current_text("hex"),
 		}, function(label)
-			store.add_to_palette(name, self.color, label)
-			notify(("Saved %s to %s"):format(self:current_text("hex"), name))
+			local _, saved = store.add_to_palette(name, self.color, label)
+			local hex = self:current_text("hex")
+			util.notify_saved(("Saved %s to %s"):format(hex, name), saved, ("Added %s to %s"):format(hex, name))
 		end)
 	end)
 end
