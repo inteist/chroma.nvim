@@ -7,3 +7,6 @@ package.path = table.concat({
 
 vim.g.mapleader = " "
 vim.notify = function() end
+
+-- Tests must not write to the system clipboard.
+require("chroma.util").copy_to_clipboard = function() end

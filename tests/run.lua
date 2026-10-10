@@ -46,6 +46,101 @@ local function valid_win(win) return win ~= nil and vim.api.nvim_win_is_valid(wi
 
 local function valid_buf(buf) return buf ~= nil and vim.api.nvim_buf_is_valid(buf) end
 
+-- ── Test helpers ─────────────────────────────────────────────────────────────
+
+---Run keys as typed input.  `feedkeys(..., "x")` runs the typeahead until it
+---is empty.  It does not fire `CursorMoved` (tests fire it when needed), and
+---it ends Insert mode at the end unless `keep_insert` is set.
+local function feed(keys, keep_insert) vim.api.nvim_feedkeys(vim.keycode(keys), keep_insert and "x!" or "x", false) end
+
+---Let timers and scheduled callbacks run.
+local function flush()
+	vim.wait(40, function() return false end)
+end
+
+---Open a new buffer with `lines` and put the cursor on the first `needle`.
+---@return number buf
+local function edit_lines(lines, needle)
+	vim.cmd("enew!")
+	local buf = vim.api.nvim_get_current_buf()
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modified = false
+	for row, text in ipairs(needle and lines or {}) do
+		local col = text:find(needle, 1, true)
+		if col then
+			vim.api.nvim_win_set_cursor(0, { row, col - 1 })
+			break
+		end
+	end
+	return buf
+end
+
+local function line_of(buf) return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] end
+
+---Floating windows with the filetype of their buffer.
+local function floats()
+	local found = {}
+	for _, win in ipairs(vim.api.nvim_list_wins()) do
+		if vim.api.nvim_win_get_config(win).relative ~= "" then
+			local buf = vim.api.nvim_win_get_buf(win)
+			found[#found + 1] = { win = win, buf = buf, ft = vim.bo[buf].filetype }
+		end
+	end
+	return found
+end
+
+local function find_float(ft)
+	for _, float in ipairs(floats()) do
+		if float.ft == ft then
+			return float
+		end
+	end
+	return nil
+end
+
+---Configure Chroma with the defaults and a fresh store file.
+local function setup_chroma(opts)
+	local chroma = require("chroma")
+	chroma.setup(vim.tbl_deep_extend("force", {
+		store = { path = vim.fn.tempname() },
+		insert_on_confirm = true,
+		live_preview = true,
+		default_format = "hex",
+	}, opts or {}))
+	return chroma
+end
+
+---Collect `vim.notify` calls made while `fn` runs.
+local function capture_notify(fn)
+	local messages = {}
+	local original = vim.notify
+	vim.notify = function(msg, level) messages[#messages + 1] = { msg = msg, level = level } end
+	local ok, err = pcall(fn)
+	vim.notify = original
+	if not ok then
+		error(err, 0)
+	end
+	return messages
+end
+
+---Close every float, cancel an open picker, and leave one window with an empty
+---buffer.  Test buffers are wiped, so modified ones cannot block `:qa`.
+local function reset()
+	pcall(vim.cmd, "stopinsert")
+	local active = package.loaded["chroma.state"] and require("chroma.state").current()
+	if active and not active.closed then
+		pcall(active.cancel, active)
+	end
+	for _, float in ipairs(floats()) do
+		pcall(vim.api.nvim_win_close, float.win, true)
+	end
+	flush()
+	pcall(vim.cmd, "silent! only")
+	pcall(vim.cmd, "silent! %bwipeout!")
+end
+
+-- ── Utility helpers ──────────────────────────────────────────────────────────
+
 test("utility helpers use native Neovim APIs", function()
 	local util = require("chroma.util")
 	vim.api.nvim_set_hl(0, "ChromaTestHighlight", { fg = "#112233", bg = "#445566" })
@@ -54,8 +149,6 @@ test("utility helpers use native Neovim APIs", function()
 	assert_eq("#abcdef", util.theme_color("ChromaMissingHighlight", "fg", "#abcdef"))
 
 	local calls = {}
-	-- ── Utility helpers ──────────────────────────────────────────────────────────
-
 	local throttled = util.throttle(function(value) calls[#calls + 1] = value end, 20)
 	throttled("first")
 	throttled("second")
@@ -66,25 +159,61 @@ test("utility helpers use native Neovim APIs", function()
 	assert_true(#calls <= 2, "throttle should coalesce calls during the cooldown")
 end)
 
-test("input prompts delegate to vim.ui.input", function()
+-- ── Input prompt ─────────────────────────────────────────────────────────────
+
+test("input prompt floats above the picker and gives focus back", function()
+	local chroma = setup_chroma()
 	local input = require("chroma.input")
-	local original = vim.ui.input
-	local seen_opts
-	local result
-	vim.ui.input = function(opts, callback)
-		seen_opts = opts
-		callback("#abcdef")
-	end
+	local state = chroma.open({ value = "#336699" })
+	local picker_win = state.win.win
+	local called, result = false, nil
 
-	input.prompt({ prompt = "Color value", default = "#000000" }, function(value) result = value end)
-
-	-- ── Input prompts ────────────────────────────────────────────────────────────
-
-	vim.ui.input = original
-	assert_eq("Color value", seen_opts.prompt)
-	assert_eq("#000000", seen_opts.default)
+	input.prompt({ prompt = "Color value", default = "#abcdef" }, function(value)
+		called, result = true, value
+	end)
+	local prompt = find_float("chroma_input")
+	assert_true(prompt ~= nil, "prompt window should open")
+	assert_eq(prompt.win, vim.api.nvim_get_current_win(), "prompt should have focus")
+	local prompt_z = vim.api.nvim_win_get_config(prompt.win).zindex
+	assert_true(prompt_z > vim.api.nvim_win_get_config(picker_win).zindex, "prompt should be drawn above the picker")
+	feed("<cr>")
+	flush()
+	assert_true(called, "<cr> should confirm")
 	assert_eq("#abcdef", result)
+	assert_eq(picker_win, vim.api.nvim_get_current_win(), "focus should return to the picker")
+	assert_eq("n", vim.api.nvim_get_mode().mode, "the picker must not stay in Insert mode")
+
+	called, result = false, "unset"
+	input.prompt({ prompt = "Color value", default = "x" }, function(value)
+		called, result = true, value
+	end)
+	feed("<esc>")
+	flush()
+	assert_true(called, "<esc> should cancel")
+	assert_eq(nil, result, "cancel passes nil")
+	assert_eq(picker_win, vim.api.nvim_get_current_win())
+
+	-- A window close (`:q`) cancels too, and the callback runs after the close.
+	local focus_in_callback
+	called, result = false, "unset"
+	input.prompt({ prompt = "Color value", default = "x" }, function(value)
+		called, result, focus_in_callback = true, value, vim.api.nvim_get_current_win()
+	end)
+	vim.api.nvim_win_close(find_float("chroma_input").win, true)
+	flush()
+	assert_true(called, "closing the prompt window should cancel")
+	assert_eq(nil, result)
+	assert_eq(picker_win, focus_in_callback, "the callback runs after focus is back")
+	-- The prompt closed before its queued Insert-mode start ran; that start must
+	-- not act in the picker, where `c` would then be typed as text.
+	state:select_channel("a")
+	feed("c")
+	assert_true(state.field_active, "`c` must still focus the color field")
+	assert_eq("n", vim.api.nvim_get_mode().mode, "a closed prompt must not start Insert mode in the picker")
+	state:cancel()
 end)
+
+-- ── Color parsing & formatting ───────────────────────────────────────────────
 
 test("color parser supports 0x-prefixed RGB and ARGB hex", function()
 	local color = require("chroma.color")
@@ -100,8 +229,6 @@ test("color parser supports 0x-prefixed RGB and ARGB hex", function()
 	assert_eq("0xff474a54", color.format(argb, "argb0x"))
 
 	local translucent = color.parse("0x80474A54")
-	-- ── Color parsing & formatting ───────────────────────────────────────────────
-
 	assert_eq(71, translucent.r)
 	assert_eq(74, translucent.g)
 	assert_eq(84, translucent.b)
@@ -197,6 +324,8 @@ test("color parser folds parenthesized rgb rgba and argb into regular formats", 
 	assert_eq(1, #semicolon_matches)
 	assert_eq("(217, 217, 217, 1)", semicolon_matches[1].text)
 	assert_eq("rgba", semicolon_matches[1].format)
+	assert_eq("args", semicolon_matches[1].replace_mode, "bare tuples keep their parentheses")
+	assert_eq("217, 217, 217, 1", semicolon_matches[1].replace_text)
 
 	-- Verify that find_all also discovers `argb()` function-call syntax.
 	local argb_call_matches = color.find_all("color: argb(0.3, 255, 255, 255)")
@@ -215,36 +344,27 @@ test("color parser folds parenthesized rgb rgba and argb into regular formats", 
 	assert_eq("rgba", rgba_matches[2].format)
 end)
 
+-- ── Replacement in the source buffer ─────────────────────────────────────────
+
 test("prefixed tuple replacement preserves the original prefix", function()
 	local state_mod = require("chroma.state")
-	local buf = vim.api.nvim_create_buf(false, true)
-	local old_buf = vim.api.nvim_get_current_buf()
-	local line = "fg = Color(255, 255, 255, 0.8)"
-
-	vim.api.nvim_buf_set_lines(buf, 0, -1, false, { line })
-	vim.api.nvim_set_current_buf(buf)
-	vim.api.nvim_win_set_cursor(0, { 1, line:find("Color") - 1 })
+	local buf = edit_lines({ "fg = Color(255, 255, 255, 0.8)" }, "Color")
 
 	local target = state_mod.locate_cursor_target()
 	assert_eq("255, 255, 255, 0.8", target.original_text)
 	assert_eq("args", target.replace_mode)
 
-	-- ── Prefixed tuple replacement ───────────────────────────────────────────────
-
-	-- End-to-end test: creates a scratch buffer with a prefixed tuple, locates
-	-- the target under cursor, opens a picker state, changes the color, confirms,
-	-- and verifies that only the inner arguments were replaced in the buffer.
+	-- Open a picker state on the target, change the color, confirm, and check
+	-- that only the inner arguments were replaced in the buffer.
 	local picker = state_mod.State.new({ target = target, live_preview = false })
 	picker.color = { r = 1, g = 2, b = 3, a = 0.5 }
 	picker.format = "rgba"
 	picker:confirm()
 
-	local updated = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
-	assert_eq("fg = Color(1, 2, 3, 0.5)", updated)
-
-	vim.api.nvim_set_current_buf(old_buf)
-	vim.api.nvim_buf_delete(buf, { force = true })
+	assert_eq("fg = Color(1, 2, 3, 0.5)", line_of(buf))
 end)
+
+-- ── Picker window ────────────────────────────────────────────────────────────
 
 test("window helper manages lifecycle, keymaps, title, and help", function()
 	require("chroma.highlights").set_highlights()
@@ -260,15 +380,13 @@ test("window helper manages lifecycle, keymaps, title, and help", function()
 		text = { "hello" },
 		title = "Test",
 		footer = { { " q ", "ChromaFooterKey" } },
-		-- ── Window helper ────────────────────────────────────────────────────────────
-
 		keys = {
 			q = {
 				function(current) mapped = current == win end,
 				desc = "Mark",
 			},
 			["?"] = {
-				function(current) current:toggle_help({ col_width = 24, key_width = 8 }) end,
+				function(current) current:toggle_help() end,
 				desc = "Help",
 			},
 		},
@@ -283,7 +401,7 @@ test("window helper manages lifecycle, keymaps, title, and help", function()
 	vim.api.nvim_win_call(win.win, function() vim.cmd("normal q") end)
 	assert_true(mapped, "buffer-local keymap should receive the ChromaWindow instance")
 
-	win:toggle_help({ col_width = 24, key_width = 8 })
+	win:toggle_help()
 	local help_win, help_buf = win.help_win, win.help_buf
 	assert_true(valid_win(help_win), "help window should open")
 	assert_true(valid_buf(help_buf), "help buffer should open")
@@ -302,51 +420,40 @@ test("window helper manages lifecycle, keymaps, title, and help", function()
 	assert_false(valid_buf(buf), "owned scratch buffer should be wiped")
 end)
 
+-- ── Palette manager ──────────────────────────────────────────────────────────
+
 test("palette manager opens with the built-in window helper", function()
 	local store = require("chroma.store")
 	store.setup({ path = vim.fn.tempname() })
 	store.add_to_palette("Test", "#ff00ff", "Pink")
 
 	require("chroma.palette").open()
-	local palette_win, palette_buf
-	for _, candidate in ipairs(vim.api.nvim_list_wins()) do
-		local buf = vim.api.nvim_win_get_buf(candidate)
-		if vim.bo[buf].filetype == "chroma_palette" then
-			palette_win, palette_buf = candidate, buf
-			break
-		end
-	end
-
-	assert_true(valid_win(palette_win), "palette floating window should open")
-	assert_true(valid_buf(palette_buf), "palette buffer should open")
-	local text = table.concat(vim.api.nvim_buf_get_lines(palette_buf, 0, -1, false), "\n")
+	local palette = find_float("chroma_palette")
+	assert_true(palette ~= nil, "palette floating window should open")
+	assert_true(valid_buf(palette.buf), "palette buffer should open")
+	local text = table.concat(vim.api.nvim_buf_get_lines(palette.buf, 0, -1, false), "\n")
 	assert_true(text:find("#ff00ff", 1, true) ~= nil, "palette buffer should render stored colors")
-	pcall(vim.api.nvim_win_close, palette_win, true)
+	pcall(vim.api.nvim_win_close, palette.win, true)
+	assert_eq(nil, find_float("chroma_palette_outer"), "closing a pane closes the whole palette")
 end)
-
--- ── Palette manager ──────────────────────────────────────────────────────────
 
 test("palette store supports moving colors between palettes", function()
 	local store = require("chroma.store")
 	store.setup({ path = vim.fn.tempname() })
-	local entry = store.add_to_palette("SourcePalette", "#112233", "TestColor")
+	store.add_to_palette("SourcePalette", "#112233", "TestColor")
 
-	local items = store.items()
 	local item_to_move
-	for _, item in ipairs(items) do
+	for _, item in ipairs(store.items()) do
 		if item.hex == "#112233" then
 			item_to_move = item
 			break
 		end
 	end
 	assert_true(item_to_move ~= nil, "item should be found in store")
+	assert_true(store.move_to_palette(item_to_move, "DestPalette"), "should successfully move color to new palette")
 
-	local success = store.move_to_palette(item_to_move, "DestPalette")
-	assert_true(success, "should successfully move color to new palette")
-
-	local updated_items = store.items()
 	local moved_item
-	for _, item in ipairs(updated_items) do
+	for _, item in ipairs(store.items()) do
 		if item.hex == "#112233" then
 			moved_item = item
 			break
@@ -355,45 +462,31 @@ test("palette store supports moving colors between palettes", function()
 	assert_eq("DestPalette", moved_item.palette, "should be in DestPalette")
 end)
 
-test("palette buffer uses nested dual-pane floating windows with scrollbind and cursorbind", function()
+test("palette buffer uses nested dual-pane floating windows without window binds", function()
 	local store = require("chroma.store")
 	store.setup({ path = vim.fn.tempname() })
 	store.add_to_palette("Test", "#ff00ff", "Pink")
 
 	require("chroma.palette").open()
-	local outer_win, outer_buf
-	local left_win, left_buf
-	local right_win, right_buf
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		local buf = vim.api.nvim_win_get_buf(win)
-		local ft = vim.bo[buf].filetype
-		if ft == "chroma_palette_outer" then
-			outer_win, outer_buf = win, buf
-		elseif ft == "chroma_palette" then
-			left_win, left_buf = win, buf
-		elseif ft == "chroma_palette_labels" then
-			right_win, right_buf = win, buf
-		end
+	local outer = find_float("chroma_palette_outer")
+	local left = find_float("chroma_palette")
+	local right = find_float("chroma_palette_labels")
+
+	assert_true(outer ~= nil and valid_win(outer.win), "outer window should open")
+	assert_true(left ~= nil and valid_win(left.win), "left palette window should open")
+	assert_true(right ~= nil and valid_win(right.win), "right labels window should open")
+
+	assert_false(vim.bo[left.buf].modifiable, "left palette buffer should be read-only")
+	assert_true(vim.bo[right.buf].modifiable, "right labels buffer should be modifiable")
+
+	for _, pane in ipairs({ left, right }) do
+		assert_true(vim.wo[pane.win].cursorline, "panes should have cursorline")
+		-- The binds would also bind the user's own windows (diff mode sets both).
+		assert_false(vim.wo[pane.win].scrollbind, "panes must not use scrollbind")
+		assert_false(vim.wo[pane.win].cursorbind, "panes must not use cursorbind")
 	end
 
-	assert_true(valid_win(outer_win), "outer window should open")
-	assert_true(valid_win(left_win), "left palette window should open")
-	assert_true(valid_win(right_win), "right labels window should open")
-	assert_true(valid_buf(left_buf), "left palette buffer should open")
-	assert_true(valid_buf(right_buf), "right labels buffer should open")
-
-	assert_false(vim.bo[left_buf].modifiable, "left palette buffer should be read-only")
-	assert_true(vim.bo[right_buf].modifiable, "right labels buffer should be modifiable")
-
-	assert_true(vim.wo[left_win].cursorline, "left window should have cursorline")
-	assert_true(vim.wo[right_win].cursorline, "right window should have cursorline")
-
-	assert_true(vim.wo[left_win].scrollbind, "left window should have scrollbind")
-	assert_true(vim.wo[right_win].scrollbind, "right window should have scrollbind")
-	assert_true(vim.wo[left_win].cursorbind, "left window should have cursorbind")
-	assert_true(vim.wo[right_win].cursorbind, "right window should have cursorbind")
-
-	pcall(vim.api.nvim_win_close, outer_win, true)
+	pcall(vim.api.nvim_win_close, outer.win, true)
 end)
 
 test("palette buffer supports saving label edits via BufWriteCmd in nested layout", function()
@@ -402,30 +495,32 @@ test("palette buffer supports saving label edits via BufWriteCmd in nested layou
 	store.add_to_palette("Test", "#ff00ff", "Pink")
 
 	require("chroma.palette").open()
-	local outer_win
-	local right_buf
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		local buf = vim.api.nvim_win_get_buf(win)
-		local ft = vim.bo[buf].filetype
-		if ft == "chroma_palette_outer" then
-			outer_win = win
-		elseif ft == "chroma_palette_labels" then
-			right_buf = buf
-		end
+	local outer = find_float("chroma_palette_outer")
+	local right = find_float("chroma_palette_labels")
+
+	-- Edit two labels in the right buffer (line 3 represents first item)
+	vim.api.nvim_buf_set_lines(right.buf, 2, 3, false, { " HotPink" })
+	vim.api.nvim_buf_set_lines(right.buf, 3, 4, false, { " Second" })
+
+	-- Trigger BufWriteCmd; all label changes are written in one save
+	local saves, save = 0, store.save
+	store.save = function()
+		saves = saves + 1
+		return save()
 	end
-
-	-- Edit the label in the right buffer (line 3 represents first item)
-	vim.api.nvim_buf_set_lines(right_buf, 2, 3, false, { " HotPink" })
-
-	-- Trigger BufWriteCmd
-	vim.api.nvim_buf_call(right_buf, function() vim.cmd("write") end)
+	vim.api.nvim_buf_call(right.buf, function() vim.cmd("write") end)
+	store.save = save
 
 	-- Check that the store has been updated
 	local items = store.items()
 	assert_eq("HotPink", items[1].label)
+	assert_eq("Second", items[2].label)
+	assert_eq(1, saves, "one save for all labels")
 
-	pcall(vim.api.nvim_win_close, outer_win, true)
+	pcall(vim.api.nvim_win_close, outer.win, true)
 end)
+
+-- ── Integration ──────────────────────────────────────────────────────────────
 
 test("chroma opens without an external UI module", function()
 	local dependency = "sn" .. "acks"
@@ -433,12 +528,7 @@ test("chroma opens without an external UI module", function()
 	package.loaded[dependency] = nil
 	_G[global_name] = nil
 
-	local chroma = require("chroma")
-	chroma.setup({
-		store = { path = vim.fn.tempname() },
-		insert_on_confirm = false,
-		live_preview = false,
-	})
+	local chroma = setup_chroma({ insert_on_confirm = false, live_preview = false })
 
 	local state = chroma.open({ value = "#336699", insert_on_confirm = false, live_preview = false })
 	assert_true(state:is_open(), "picker should open with the built-in window helper")
@@ -451,10 +541,10 @@ for _, item in ipairs(tests) do
 	local ok, err = xpcall(item.fn, debug.traceback)
 	if ok then
 		io.stdout:write("✓ " .. item.name .. "\n")
-	-- ── Integration ──────────────────────────────────────────────────────────────
 	else
 		failures[#failures + 1] = "✗ " .. item.name .. "\n" .. err
 	end
+	reset()
 end
 
 if #failures > 0 then
@@ -463,3 +553,4 @@ if #failures > 0 then
 end
 
 io.stdout:write(("%d tests passed\n"):format(#tests))
+vim.cmd("qa!")
