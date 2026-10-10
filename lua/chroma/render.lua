@@ -174,6 +174,8 @@ local function picker_footer()
 		{ "alette ", "ChromaFooterDesc" },
 		{ " y", "ChromaFooterKey" },
 		{ "ank ", "ChromaFooterDesc" },
+		{ " ?", "ChromaFooterKey" },
+		{ " help ", "ChromaFooterDesc" },
 		{ " ", "ChromaFooter" },
 	}
 	-- cspell: enable
