@@ -197,17 +197,20 @@ local function build_model(state)
 		{ { "  Formats", "ChromaTitle" } },
 	}
 
+	-- Formats the target cannot take (see `State:formats()`) are shown muted.
+	local available = state:formats()
 	for _, fmt in ipairs(cfg.format_order) do
 		local active = fmt == state.format
+		local usable = vim.tbl_contains(available, fmt)
 		format_lines[#format_lines + 1] = {
 			{ "  " },
 			{ active and "● " or "○ ", active and "ChromaAccent" or "ChromaMuted" },
 			{
 				align(color.format_labels[fmt], 13),
-				active and "ChromaActive" or "ChromaSelectorTitle",
+				active and "ChromaActive" or (usable and "ChromaSelectorTitle" or "ChromaMuted"),
 			},
 			{ "  " },
-			{ color.format(state.color, fmt), "ChromaValue" },
+			{ color.format(state.color, fmt), usable and "ChromaValue" or "ChromaMuted" },
 		}
 	end
 
