@@ -14,6 +14,14 @@ local util = require("chroma.util")
 local notify = util.notify
 
 local preview_ns = vim.api.nvim_create_namespace("chroma_preview")
+---Formats that can replace the arguments of a wrapper call such as
+---`Color(r, g, b, a)` without changing the argument order.  A bare tuple keeps
+---its detected format (see `State:formats()`).
+local ARGS_FORMATS = {
+	rgb = { "rgb", "rgba" },
+	rgba = { "rgb", "rgba" },
+	argb = { "argb" },
+}
 
 -- ── Module-level state ───────────────────────────────────────────────────────
 
@@ -38,7 +46,7 @@ local function get_config() return config end
 
 ---Locate a color in the current visual selection and narrow the
 ---replacement region to just the inner arguments when the match is a
----prefixed tuple (e.g. `Color(r, g, b)` → replace only `r, g, b`).
+---prefixed or bare tuple (e.g. `Color(r, g, b)` → replace only `r, g, b`).
 ---@return table?
 local function locate_visual_target()
 	local start_pos = vim.fn.getpos("'<")
@@ -80,13 +88,14 @@ local function locate_visual_target()
 			format = fmt,
 			replace_mode = span and span.mode or nil,
 			replace_suffix_len = span and span.suffix_len or 0,
+			replace_bare = span and span.bare or nil,
 		}
 	end
 	return nil
 end
 
 ---Locate a color literal under the cursor and build a target table.
----When the match includes a replacement span (prefixed tuples), the
+---When the match includes a replacement span (prefixed or bare tuples), the
 ---target’s start/end columns point at the inner arguments only.
 ---@return table?
 local function locate_cursor_target()
@@ -108,6 +117,7 @@ local function locate_cursor_target()
 		format = match.format,
 		replace_mode = match.replace_mode,
 		replace_suffix_len = match.replace_suffix_len or 0,
+		replace_bare = match.replace_bare,
 	}
 end
 
@@ -256,7 +266,7 @@ function State:current_text(fmt) return color.format(self.color, fmt or self.for
 
 ---Format the text that should be written back to the source target.
 ---
----When the target uses `replace_mode = "args"` (prefixed tuples like
+---When the target uses `replace_mode = "args"` (prefixed or bare tuples like
 ---`Color(...)`), only the inner comma-separated arguments are returned,
 ---preserving the surrounding wrapper intact in the source buffer.
 ---@param fmt? string
@@ -285,6 +295,38 @@ function State:sync_field_from_color()
 	local position = geo.color_field_position(self.color)
 	self.field_x = position.x
 	self.field_y = position.y
+end
+
+-- ── Formats ──────────────────────────────────────────────────────────────────
+
+---Formats the user can switch to for the current target.
+---
+---A wrapper call only accepts argument lists in its own order, so
+---`Color(r, g, b, a)` stays on rgb/rgba and `make_color(a, r, g, b)` stays on
+---argb.  A bare tuple keeps its detected format: dropping the alpha of
+---`(217, 217, 217, 0.5)` would change its arity, and a bare 3-tuple is not
+---detected as a color, so the picker could not open on it again.
+---@return string[]
+function State:formats()
+	local target = self.target
+	if target and target.replace_mode == "args" then
+		if target.replace_bare then
+			return { target.format }
+		end
+		return ARGS_FORMATS[target.format] or { target.format }
+	end
+	return config.format_order
+end
+
+---Whether `fmt` can be written to the current target.
+---@param fmt string
+---@return boolean
+function State:accepts_format(fmt)
+	local target = self.target
+	if target and target.replace_mode == "args" then
+		return vim.tbl_contains(self:formats(), fmt)
+	end
+	return color.format_labels[fmt] ~= nil
 end
 
 -- ── Control navigation ───────────────────────────────────────────────────────
@@ -418,7 +460,7 @@ function State:set_color(value, fmt, opts)
 	else
 		self:sync_field_from_color()
 	end
-	if fmt then
+	if fmt and self:accepts_format(fmt) then
 		self.format = fmt
 	end
 	self.changed = true
@@ -431,7 +473,7 @@ end
 ---Switch to a specific output format.
 ---@param fmt string
 function State:set_format(fmt)
-	if not vim.tbl_contains(config.format_order, fmt) then
+	if fmt == self.format or not vim.tbl_contains(self:formats(), fmt) then
 		return
 	end
 	self.format = fmt
@@ -443,15 +485,20 @@ end
 ---Cycle through output formats.
 ---@param delta? number `1` or `-1`.
 function State:cycle_format(delta)
+	local formats = self:formats()
+	if #formats < 2 then
+		notify("This target keeps its format: " .. (color.format_labels[self.format] or self.format), "warn")
+		return
+	end
 	local current = 1
-	for index, fmt in ipairs(config.format_order) do
+	for index, fmt in ipairs(formats) do
 		if fmt == self.format then
 			current = index
 			break
 		end
 	end
-	local next_index = ((current - 1 + (delta or 1)) % #config.format_order) + 1
-	self:set_format(config.format_order[next_index])
+	local next_index = ((current - 1 + (delta or 1)) % #formats) + 1
+	self:set_format(formats[next_index])
 end
 
 -- ── Editor preview ───────────────────────────────────────────────────────────

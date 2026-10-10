@@ -876,9 +876,9 @@ function M.format_args(c, fmt)
 		return ("%d, %d, %d, %s"):format(c.r, c.g, c.b, alpha_string(c.a))
 	end
 	-- Safety net: formats without a parenthesised representation (hex, hexa,
-	-- etc.) fall through to the full formatter.  In practice this path is
-	-- unreachable because `replacement_text()` only routes here for rgb/rgba/
-	-- argb formats, but the fallback keeps the function total.
+	-- etc.) fall through to the full formatter.  `State:formats()` keeps
+	-- wrapper targets on rgb/rgba or argb, so the picker does not reach this
+	-- path; the fallback keeps the function total for other callers.
 	return M.format(c, fmt)
 end
 
