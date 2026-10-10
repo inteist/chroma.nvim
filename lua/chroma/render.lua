@@ -19,6 +19,13 @@ local M = {}
 
 local CHANNEL_LABEL_WIDTH = 11
 
+---Byte column of the `▸` selection marker on channel rows.
+local MARKER_COL = 2
+
+---Indent of the color field and the hue marker row: two spaces, the marker
+---column, the channel label column and two spaces.
+local FIELD_PREFIX = "  " .. "  " .. align("", CHANNEL_LABEL_WIDTH) .. "  "
+
 -- ── Line building helpers ────────────────────────────────────────────────────
 
 ---Append a composed line to the lines + hls arrays.
@@ -188,11 +195,13 @@ end
 ---@param state ChromaState
 ---@return string[] lines
 ---@return table[] hls
+---@return { row: number, col: number }? cursor 0-based position of the active control.
 local function build_model(state)
 	hl_mod.ensure()
 	local cfg = state_mod.get_config()
 	local lines = {}
 	local hls = {}
+	local cursor
 	local swatch = hl_mod.live_swatch_hl(state.color, false, "Current")
 	local text_swatch = hl_mod.live_swatch_hl(state.color, true, "CurrentText")
 	local preview = { { string.rep("█", geo.PREVIEW_WIDTH), swatch } }
@@ -230,11 +239,6 @@ local function build_model(state)
 	add_split_line(lines, hls, { { "  " } }, hex_preview, geo.LAYOUT_WIDTH)
 	add_line(lines, hls, { { "" } })
 
-	state.field_cursor = nil
-	local field_position = {
-		x = state.field_x or geo.color_field_position(state.color).x,
-		y = state.field_y or geo.color_field_position(state.color).y,
-	}
 	add_line(lines, hls, {
 		{ "  " },
 		{
@@ -248,19 +252,14 @@ local function build_model(state)
 		{ "  " },
 		{ "hjkl or arrows to adjust saturation", "ChromaMuted" },
 	})
-	local field_prefix_text = "  " .. "  " .. align("", 11) .. "  "
 	hl_mod.define_field(state.hue)
 	for row = 1, geo.COLOR_FIELD_HEIGHT do
-		local prefix = { { "  " }, { "  " }, { align("", 11) }, { "  " } }
-		local field_row = #lines
-		vim.list_extend(prefix, color_field_parts(state, row))
-		add_line(lines, hls, prefix)
-		if row == field_position.y then
-			state.field_cursor = {
-				row = field_row,
-				col = #field_prefix_text + ((field_position.x - 1) * #"█"),
-			}
+		if state.field_active and row == state.field_y then
+			cursor = { row = #lines, col = #FIELD_PREFIX + (state.field_x - 1) * #"█" }
 		end
+		local parts = { { FIELD_PREFIX } }
+		vim.list_extend(parts, color_field_parts(state, row))
+		add_line(lines, hls, parts)
 	end
 
 	add_line(lines, hls, { { "" } })
@@ -280,9 +279,13 @@ local function build_model(state)
 		local value = state:channel_value(def.key)
 		local selected = not state.field_active and index == state.channel_index
 		if def.key == "h" then
-			local marker = { { "  " }, { "  " }, { align("", 11) }, { "  " } }
+			local marker = { { FIELD_PREFIX } }
 			vim.list_extend(marker, hue_marker_parts(value))
 			add_line(lines, hls, marker)
+		end
+		if selected then
+			-- Keep the cursor on the selected row so a short window scrolls to it.
+			cursor = { row = #lines, col = MARKER_COL }
 		end
 		local parts = {
 			{ "  " },
@@ -300,25 +303,27 @@ local function build_model(state)
 		})
 		add_line(lines, hls, parts)
 	end
-	return lines, hls
+	return lines, hls, cursor
 end
 
 ---Flush the rendered model into the picker buffer.
 ---@param state ChromaState
 local function render(state)
-	if not (state.win and state.win.buf and vim.api.nvim_buf_is_valid(state.win.buf)) then
+	local win = state.win
+	if not (win and win:buf_valid()) then
 		return
 	end
-	local lines, hls = build_model(state)
-	vim.bo[state.win.buf].modifiable = true
-	vim.api.nvim_buf_set_lines(state.win.buf, 0, -1, false, lines)
-	vim.api.nvim_buf_clear_namespace(state.win.buf, render_ns, 0, -1)
+	local lines, hls, cursor = build_model(state)
+	local buf = win.buf
+	vim.api.nvim_buf_clear_namespace(buf, render_ns, 0, -1)
+	vim.bo[buf].modifiable = true
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].modifiable = false
 	for _, h in ipairs(hls) do
-		vim.api.nvim_buf_add_highlight(state.win.buf, render_ns, h.hl, h.row, h.start_col, h.end_col)
+		vim.api.nvim_buf_set_extmark(buf, render_ns, h.row, h.start_col, { end_col = h.end_col, hl_group = h.hl })
 	end
-	vim.bo[state.win.buf].modifiable = false
-	if state.field_cursor and state.win.win and vim.api.nvim_win_is_valid(state.win.win) then
-		pcall(vim.api.nvim_win_set_cursor, state.win.win, { state.field_cursor.row + 1, state.field_cursor.col })
+	if cursor and win:win_valid() then
+		pcall(vim.api.nvim_win_set_cursor, win.win, { cursor.row + 1, cursor.col })
 	end
 	state.win:set_title("󰏘  Chroma", "center")
 end
