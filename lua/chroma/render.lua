@@ -393,6 +393,12 @@ end
 ---Create and show the picker window for the given state.
 ---@param state ChromaState
 function M.show(state)
+	-- An Insert mode mapping can open the picker; its buffer is not modifiable.
+	local mode = vim.api.nvim_get_mode().mode
+	local was_inserting = mode:find("^[iR]") ~= nil or mode:find("^ni") ~= nil
+	if was_inserting then
+		vim.cmd("stopinsert")
+	end
 
 	state_mod.set_current(state)
 
@@ -424,6 +430,15 @@ function M.show(state)
 	state:attach_editor_highlights()
 	render(state)
 	state:sync_editor_preview()
+	if was_inserting then
+		-- Leaving Insert mode moves the cursor one cell left after this call
+		-- returns; render again to put it back on the active control.
+		vim.schedule(function()
+			if state:is_open() then
+				render(state)
+			end
+		end)
+	end
 end
 
 return M
