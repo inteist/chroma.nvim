@@ -1032,6 +1032,10 @@ end
 -- Return true when two match spans [start_col, end_col) overlap.
 function overlaps(a, b) return a.start_col < b.end_col and b.start_col < a.end_col end
 
+-- Return the character before byte `s` and the character after byte `e`
+-- ("" at the line edges).
+local function neighbours(line, s, e) return line:sub(s - 1, s - 1), line:sub(e + 1, e + 1) end
+
 ---Find all parseable color literals in a single line of text.
 ---
 ---Runs five sequential scanning passes, each targeting a different
@@ -1041,6 +1045,9 @@ function overlaps(a, b) return a.start_col < b.end_col and b.start_col < a.end_c
 ---more specific pattern (e.g. `rgba(...)` prevents the bare-tuple pass
 ---from also matching its inner `(...)`).
 ---
+---Hex literals and color names only match as whole tokens, so identifiers
+---such as `#feed-list`, `&#039;` or `is_red` are not colors.
+---
 ---The returned columns are byte-based and compatible with `nvim_buf_set_text`.
 ---@param line string
 ---@return table[] matches
@@ -1048,11 +1055,16 @@ function M.find_all(line)
 	local matches = {}
 	local start = 1
 	while true do
-		local s, e = line:find("#%x+", start)
+		-- `%f[^%w_%-]` stops `#feed-list` and `#add_item` from matching.
+		local s, e = line:find("#%x+%f[^%w_%-]", start)
 		if not s then
 			break
 		end
-		add_match(matches, line, s, e)
+		-- A word character or `&` before `#` means a URL fragment or an HTML entity.
+		local before = neighbours(line, s, e)
+		if not before:match("[%w_&]") then
+			add_match(matches, line, s, e)
+		end
 		start = e + 1
 	end
 
@@ -1098,12 +1110,14 @@ function M.find_all(line)
 
 	start = 1
 	while true do
-		local s, e = line:find("%f[%a][%a]+%f[^%a]", start)
+		local s, e = line:find("%a+", start)
 		if not s then
 			break
 		end
-		local name = line:sub(s, e):lower()
-		if M.names[name] then
+		-- Skip words that belong to an identifier or selector: `is_red`,
+		-- `red_button`, `colors.red`, `--color-red`, `#red`, `$red`, `@red`.
+		local before, after = neighbours(line, s, e)
+		if M.names[line:sub(s, e):lower()] and not before:match("[%w_%.%-#%$@]") and not after:match("[%w_%-]") then
 			add_match(matches, line, s, e)
 		end
 		start = e + 1
