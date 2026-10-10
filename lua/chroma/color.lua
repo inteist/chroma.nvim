@@ -1013,7 +1013,8 @@ function M.contrast(c)
 		return channel <= 0.03928 and channel / 12.92 or ((channel + 0.055) / 1.055) ^ 2.4
 	end
 	local luminance = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-	return luminance > 0.5 and "#000000" or "#ffffff"
+	-- Above ~0.179 black text has a higher WCAG contrast ratio than white text.
+	return luminance > 0.179 and "#000000" or "#ffffff"
 end
 
 -- Forward declaration so `add_match` can call `overlaps` before its
