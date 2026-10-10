@@ -3,6 +3,9 @@
 ---Manages the active color, format, target buffer reference, channel
 ---selection, and field cursor position.  The state is the central model
 ---that `render.lua` reads from and `palette.lua` / keymaps write to.
+---
+---Hue and HSL saturation/lightness are kept as floats next to the 8-bit RGB
+---color, so slider steps that round to the same RGB value are not lost.
 
 local color = require("chroma.color")
 local store = require("chroma.store")
@@ -198,6 +201,20 @@ local function resolve_initial(opts)
 	return parsed, opts.format or fmt, nil
 end
 
+---HSL saturation and lightness of a color, as floats in percent.
+---@param c DotconfigColor
+---@return { s: number, l: number }
+local function hsl_of(c)
+	local hsl = color.to_hsl(c)
+	return { s = hsl.s, l = hsl.l }
+end
+
+---@param value number
+---@param min number
+---@param max number
+---@return number
+local function clamp(value, min, max) return math.max(min, math.min(max, value)) end
+
 -- ── State class ──────────────────────────────────────────────────────────────
 
 ---@class ChromaState
@@ -209,11 +226,11 @@ end
 ---@field source_pos number[]
 ---@field channel_index number
 ---@field field_active boolean
----@field field_cursor table?
 ---@field field_x number
 ---@field field_y number
----@field hue number
----@field changed boolean
+---@field hue number Hue in degrees; kept for gray colors, which have no hue.
+---@field hsl { s: number, l: number } HSL saturation and lightness floats.
+---@field changed boolean Whether the user changed the color or the format.
 ---@field closed boolean
 ---@field insert_on_confirm boolean
 ---@field live_preview boolean
@@ -229,7 +246,6 @@ function State.new(opts)
 	local initial, fmt, target = resolve_initial(opts)
 	initial = color.normalize(initial or color.parse_input(config.default_color))
 
-	local initial_hsv = color.to_hsv(initial)
 	local initial_field = geo.color_field_position(initial)
 	local self = setmetatable({
 		color = initial,
@@ -240,10 +256,10 @@ function State.new(opts)
 		source_pos = vim.api.nvim_win_get_cursor(0),
 		channel_index = 1,
 		field_active = true,
-		field_cursor = nil,
 		field_x = initial_field.x,
 		field_y = initial_field.y,
-		hue = initial_hsv.h,
+		hue = initial_field.hsv.h,
+		hsl = hsl_of(initial),
 		changed = false,
 		closed = false,
 		insert_on_confirm = opts.insert_on_confirm ~= false and config.insert_on_confirm,
@@ -295,6 +311,20 @@ function State:sync_field_from_color()
 	local position = geo.color_field_position(self.color)
 	self.field_x = position.x
 	self.field_y = position.y
+end
+
+---Current value of a channel slider.  Hue, saturation and lightness come from
+---the float model, so small steps are not lost to 8-bit RGB rounding.
+---@param key string
+---@return number
+function State:channel_value(key)
+	if key == "h" then
+		return self.hue
+	end
+	if key == "s" or key == "l" then
+		return self.hsl[key]
+	end
+	return color.channel_value(self.color, key)
 end
 
 -- ── Formats ──────────────────────────────────────────────────────────────────
@@ -382,8 +412,8 @@ end
 ---@param large? boolean
 function State:move_field(dx, dy, large)
 	local step = large and 3 or 1
-	local x = math.max(1, math.min(geo.COLOR_FIELD_WIDTH, (self.field_x or 1) + (dx or 0) * step))
-	local y = math.max(1, math.min(geo.COLOR_FIELD_HEIGHT, (self.field_y or 1) + (dy or 0) * step))
+	local x = clamp(self.field_x + (dx or 0) * step, 1, geo.COLOR_FIELD_WIDTH)
+	local y = clamp(self.field_y + (dy or 0) * step, 1, geo.COLOR_FIELD_HEIGHT)
 	self.field_active = true
 	self:set_color(
 		geo.color_field_color(self.hue, x, y, self.color.a),
@@ -397,7 +427,7 @@ end
 ---@param large? boolean
 function State:adjust_vertical(direction, large)
 	if self.field_active then
-		if direction > 0 and (self.field_y or 1) == geo.COLOR_FIELD_HEIGHT then
+		if direction > 0 and self.field_y == geo.COLOR_FIELD_HEIGHT then
 			self.field_active = false
 			self.channel_index = 1
 			self:render()
@@ -422,23 +452,31 @@ function State:adjust(direction, large)
 	if not def then
 		return
 	end
+	local step = direction * (large and def.large_step or def.step)
+	local keep = { hue = self.hue, hsl = self.hsl, field_x = self.field_x, field_y = self.field_y }
+
 	if def.key == "h" then
-		local hue = geo.discrete_hue(self.hue, direction, large)
-		self:set_color(
-			geo.color_field_color(hue, self.field_x or 1, self.field_y or 1, self.color.a),
-			nil,
-			{ hue = hue, field_x = self.field_x, field_y = self.field_y }
-		)
-		return
+		-- Rotate the hue and keep the exact saturation and lightness.
+		keep.hue = geo.discrete_hue(self.hue, direction, large)
+		self:set_color(color.from_hsl(keep.hue, self.hsl.s, self.hsl.l, self.color.a), nil, keep)
+	elseif def.key == "s" or def.key == "l" then
+		keep.hsl = { s = self.hsl.s, l = self.hsl.l }
+		keep.hsl[def.key] = clamp(keep.hsl[def.key] + step, def.min, def.max)
+		keep.field_x, keep.field_y = nil, nil
+		self:set_color(color.from_hsl(self.hue, keep.hsl.s, keep.hsl.l, self.color.a), nil, keep)
+	elseif def.key == "a" then
+		-- Alpha does not change RGB, so every derived value stays.
+		self:set_color(color.adjust_channel(self.color, "a", step), nil, keep)
+	else
+		self:set_color(color.adjust_channel(self.color, def.key, step))
 	end
-	local step = large and def.large_step or def.step
-	self:set_color(color.adjust_channel(self.color, def.key, direction * step))
 end
 
----Set the color to a new value, optionally overriding the format and hue.
+---Set the color to a new value, optionally overriding the format and the
+---derived hue, HSL and field values.
 ---@param value string|DotconfigColor
----@param fmt? string
----@param opts? { hue?: number, field_x?: number, field_y?: number }
+---@param fmt? string Ignored when the target cannot take this format.
+---@param opts? { hue?: number, hsl?: { s: number, l: number }, field_x?: number, field_y?: number }
 function State:set_color(value, fmt, opts)
 	opts = opts or {}
 	-- Strings come from callers (palette, API), not from buffer detection, so
@@ -454,9 +492,10 @@ function State:set_color(value, fmt, opts)
 	else
 		self:sync_hue_from_color()
 	end
+	self.hsl = opts.hsl or hsl_of(parsed)
 	if opts.field_x and opts.field_y then
-		self.field_x = math.max(1, math.min(geo.COLOR_FIELD_WIDTH, opts.field_x))
-		self.field_y = math.max(1, math.min(geo.COLOR_FIELD_HEIGHT, opts.field_y))
+		self.field_x = clamp(opts.field_x, 1, geo.COLOR_FIELD_WIDTH)
+		self.field_y = clamp(opts.field_y, 1, geo.COLOR_FIELD_HEIGHT)
 	else
 		self:sync_field_from_color()
 	end
