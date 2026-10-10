@@ -86,6 +86,26 @@ local function color_key(entry)
 	return parsed and color.to_hex(parsed, true) or tostring(entry.hex or entry.value or entry[1] or ""):lower()
 end
 
+-- A hand-edited file can hold any JSON type in any field, and JSON `null`
+-- decodes to `vim.NIL`.  These helpers keep only values of the expected type.
+
+---@return table
+local function list_of(value) return type(value) == "table" and value or {} end
+
+---@return string?
+local function text_of(value)
+	if type(value) == "string" then
+		return value
+	end
+	if type(value) == "number" then
+		return tostring(value)
+	end
+	return nil
+end
+
+---@return number
+local function time_of(value) return type(value) == "number" and value or now() end
+
 local function normalize_entry(entry)
 	if type(entry) == "string" then
 		entry = { hex = entry }
@@ -94,16 +114,18 @@ local function normalize_entry(entry)
 		return nil
 	end
 
-	local parsed = color.parse(entry.hex or entry.value or entry[1] or "")
+	-- `parse_input` also accepts hand-edited hex without `#`.
+	local value = entry.hex or entry.value or entry[1]
+	local parsed = type(value) == "string" and color.parse_input(value) or nil
 	if not parsed then
 		return nil
 	end
 
 	return {
 		hex = color.to_hex(parsed, parsed.a < 1),
-		label = entry.label or entry.name,
-		created_at = entry.created_at or now(),
-		used_at = entry.used_at or entry.updated_at or now(),
+		label = text_of(entry.label) or text_of(entry.name),
+		created_at = time_of(entry.created_at),
+		used_at = time_of(entry.used_at or entry.updated_at),
 	}
 end
 
@@ -113,11 +135,11 @@ local function normalize_palette(palette)
 	end
 
 	local normalized = {
-		name = palette.name or "Custom",
+		name = text_of(palette.name) or "Custom",
 		colors = {},
 	}
 
-	for _, entry in ipairs(palette.colors or palette) do
+	for _, entry in ipairs(list_of(palette.colors or palette)) do
 		local item = normalize_entry(entry)
 		if item then
 			normalized.colors[#normalized.colors + 1] = item
@@ -135,14 +157,14 @@ local function normalize_data(data)
 		palettes = {},
 	}
 
-	for _, entry in ipairs(data.recents or {}) do
+	for _, entry in ipairs(list_of(data.recents)) do
 		local item = normalize_entry(entry)
 		if item then
 			normalized.recents[#normalized.recents + 1] = item
 		end
 	end
 
-	for _, palette in ipairs(data.palettes or {}) do
+	for _, palette in ipairs(list_of(data.palettes)) do
 		local item = normalize_palette(palette)
 		if item and #item.colors > 0 then
 			normalized.palettes[#normalized.palettes + 1] = item
