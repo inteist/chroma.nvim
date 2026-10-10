@@ -5,6 +5,7 @@ local palette = require("chroma.palette")
 local highlights = require("chroma.highlights")
 local input = require("chroma.input")
 local store = require("chroma.store")
+local util = require("chroma.util")
 
 local M = {}
 
@@ -47,7 +48,7 @@ function M.open_under_cursor(opts)
 	opts = opts or {}
 	local target = opts.selection and state_mod.locate_visual_target() or state_mod.locate_cursor_target()
 	if not target then
-		require("chroma.util").notify("No color under cursor", "warn")
+		util.notify("No color under cursor", "warn")
 		return nil
 	end
 	return M.open(vim.tbl_extend("force", opts, { target = target }))
@@ -57,7 +58,6 @@ end
 ---@param opts? table
 function M.copy_under_cursor(opts)
 	opts = opts or {}
-	local util = require("chroma.util")
 	local target = opts.selection and state_mod.locate_visual_target() or state_mod.locate_cursor_target()
 	if not target then
 		util.notify("No color under cursor", "warn")
