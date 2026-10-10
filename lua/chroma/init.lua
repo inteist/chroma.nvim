@@ -100,6 +100,10 @@ end
 ---@param opts? table
 function M.copy_under_cursor(opts)
 	opts = opts or {}
+	if opts.format and not color.format_labels[opts.format] then
+		util.notify(("Unknown format %q. Formats: %s"):format(opts.format, table.concat(color.formats, ", ")), "error")
+		return
+	end
 	local target = opts.selection and state_mod.locate_visual_target() or state_mod.locate_cursor_target()
 	if not target then
 		util.notify("No color under cursor", "warn")
