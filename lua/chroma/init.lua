@@ -15,8 +15,11 @@ local commands_created = false
 
 local function create_user_command(name, callback, opts) pcall(vim.api.nvim_create_user_command, name, callback, opts) end
 
-local function format_complete()
-	return color.formats
+---Complete format names that start with the typed text.
+---@param arg_lead string
+---@return string[]
+local function format_complete(arg_lead)
+	return vim.tbl_filter(function(fmt) return vim.startswith(fmt, arg_lead) end, color.formats)
 end
 
 ---Open the interactive color picker.
