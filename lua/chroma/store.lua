@@ -164,6 +164,42 @@ local function remove_duplicate(list, key)
 	end
 end
 
+---Find the list and position of a picker item returned by `items()`.
+---
+---The color key decides the match; the item's index only chooses between
+---entries with the same key.  The list can change after `items()` ran (for
+---example, a copy moves a color to the top of the recents), and a stale
+---index alone would then point at a different color.
+---@param data table
+---@param item table
+---@return table? list
+---@return number? index
+local function locate(data, item)
+	local lists = {}
+	if item.scope == "recent" then
+		lists[1] = data.recents
+	elseif item.scope == "palette" then
+		for _, palette in ipairs(data.palettes) do
+			if palette.name == item.palette then
+				lists[#lists + 1] = palette.colors
+			end
+		end
+	end
+
+	for _, list in ipairs(lists) do
+		local entry = list[item.index]
+		if entry and color_key(entry) == item.key then
+			return list, item.index
+		end
+		for index, candidate in ipairs(list) do
+			if color_key(candidate) == item.key then
+				return list, index
+			end
+		end
+	end
+	return nil, nil
+end
+
 ---Configure the palette store.
 ---@param opts? { path?: string, max_recents?: number }
 function M.setup(opts)
@@ -261,29 +297,13 @@ end
 ---@param item table
 ---@return boolean
 function M.remove(item)
-	local data = M.load()
-	if item.scope == "recent" then
-		for i = #data.recents, 1, -1 do
-			if i == item.index or color_key(data.recents[i]) == item.key then
-				table.remove(data.recents, i)
-				M.save()
-				return true
-			end
-		end
-	elseif item.scope == "palette" then
-		for _, palette in ipairs(data.palettes) do
-			if palette.name == item.palette then
-				for i = #palette.colors, 1, -1 do
-					if i == item.index or color_key(palette.colors[i]) == item.key then
-						table.remove(palette.colors, i)
-						M.save()
-						return true
-					end
-				end
-			end
-		end
+	local list, index = locate(M.load(), item)
+	if not list then
+		return false
 	end
-	return false
+	table.remove(list, index)
+	M.save()
+	return true
 end
 
 ---Move a palette/recent item to a different palette.
@@ -297,32 +317,12 @@ function M.move_to_palette(item, new_palette)
 	end
 
 	local data = M.load()
-	local entry ---@type table?
-
-	if item.scope == "recent" then
-		for i, e in ipairs(data.recents) do
-			if i == item.index or color_key(e) == item.key then
-				entry = table.remove(data.recents, i)
-				break
-			end
-		end
-	elseif item.scope == "palette" then
-		for _, palette in ipairs(data.palettes) do
-			if palette.name == item.palette then
-				for i, e in ipairs(palette.colors) do
-					if i == item.index or color_key(e) == item.key then
-						entry = table.remove(palette.colors, i)
-						break
-					end
-				end
-			end
-		end
-	end
-
-	if not entry then
+	local list, index = locate(data, item)
+	if not list then
 		return false
 	end
 
+	local entry = table.remove(list, index)
 	local dest = find_palette(data, new_palette)
 	entry.used_at = now()
 	remove_duplicate(dest.colors, color_key(entry))
@@ -340,35 +340,15 @@ end
 ---@param label string? New display label. Empty string clears the label.
 ---@return boolean
 function M.rename(item, label)
-	local data = M.load()
-	local clean_label = vim.trim(label or "")
-	local next_label = clean_label ~= "" and clean_label or nil
-
-	if item.scope == "recent" then
-		for i, entry in ipairs(data.recents) do
-			if i == item.index or color_key(entry) == item.key then
-				entry.label = next_label
-				entry.used_at = now()
-				M.save()
-				return true
-			end
-		end
-	elseif item.scope == "palette" then
-		for _, palette in ipairs(data.palettes) do
-			if palette.name == item.palette then
-				for i, entry in ipairs(palette.colors) do
-					if i == item.index or color_key(entry) == item.key then
-						entry.label = next_label
-						entry.used_at = now()
-						M.save()
-						return true
-					end
-				end
-			end
-		end
+	local list, index = locate(M.load(), item)
+	if not list then
+		return false
 	end
-
-	return false
+	local clean_label = vim.trim(label or "")
+	list[index].label = clean_label ~= "" and clean_label or nil
+	list[index].used_at = now()
+	M.save()
+	return true
 end
 
 ---Return a flat, picker-friendly list of recent and palette colors.
