@@ -635,6 +635,51 @@ test("palette buffer supports saving label edits via BufWriteCmd in nested layou
 	pcall(vim.api.nvim_win_close, outer.win, true)
 end)
 
+-- ── Store ────────────────────────────────────────────────────────────────────
+
+test("store edits hit the right color after the list changed", function()
+	local store = require("chroma.store")
+	store.setup({ path = vim.fn.tempname() })
+	store.add_recent("#cccccc")
+	store.add_recent("#bbbbbb")
+	store.add_recent("#aaaaaa")
+	local view = vim.tbl_filter(function(item) return item.scope == "recent" end, store.items())
+	store.add_recent(view[3].hex) -- a copy moves #cccccc to the top
+	assert_true(store.remove(view[3]))
+	local hexes = vim.tbl_map(function(entry) return entry.hex end, store.load().recents)
+	assert_eq({ "#aaaaaa", "#bbbbbb" }, hexes, "#cccccc must be removed, not #bbbbbb")
+	assert_true(store.rename(view[1], "first"))
+	assert_eq("first", store.load().recents[1].label, "#aaaaaa gets the label")
+end)
+
+test("a broken palette file is never overwritten", function()
+	local store = require("chroma.store")
+	local path = vim.fn.tempname()
+	local broken = '{"palettes":[{"name":"Mine","colors":[{"hex":"#123456"}]}],}'
+	vim.fn.writefile({ broken }, path)
+	local messages = capture_notify(function()
+		store.setup({ path = path })
+		store.add_recent("#ff0000")
+	end)
+	assert_eq({ broken }, vim.fn.readfile(path), "the broken file must stay as it was")
+	assert_eq({ broken }, vim.fn.readfile(path .. ".bak"), "a backup copy should exist")
+	assert_true(#messages > 0 and messages[1].level == vim.log.levels.ERROR, "the user should see an error")
+	store.setup({ path = vim.fn.tempname() })
+end)
+
+test("a palette file with unexpected value types still loads", function()
+	local store = require("chroma.store")
+	local path = vim.fn.tempname()
+	vim.fn.writefile({
+		'{"recents": null, "palettes": [{"name": null, "colors": [{"hex": "123456", "label": 5}, "oops"]}, "x"]}',
+	}, path)
+	store.setup({ path = path })
+	local items = store.items()
+	assert_eq(1, #items)
+	assert_eq({ "#123456", "5", "Custom" }, { items[1].hex, items[1].label, items[1].palette })
+	store.setup({ path = vim.fn.tempname() })
+end)
+
 -- ── Integration ──────────────────────────────────────────────────────────────
 
 test("chroma opens without an external UI module", function()
