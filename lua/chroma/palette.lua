@@ -1,94 +1,142 @@
 ---Palette / recent-colors manager window for the color picker.
 ---
----Provides the floating buffer where users browse saved/recent colors,
----edit labels inline, and select a color to feed back into the main picker.
+---Shows saved and recent colors in two panes inside one floating container:
+---the left pane lists swatch, palette and hex value (read-only), the right
+---pane holds the labels, which you can edit in place and save with `:w`.
+---The panes stay on the same row and scroll position.  The container is not
+---focusable; focus moves between the two panes only.
 
 local color = require("chroma.color")
 local store = require("chroma.store")
-local geo = require("chroma.geometry")
 local hl_mod = require("chroma.highlights")
+local input = require("chroma.input")
 local util = require("chroma.util")
 local window = require("chroma.window")
 
 local align = util.align
 local notify = util.notify
-local copy_to_clipboard = util.copy_to_clipboard
-
--- Leave a small gutter inside the outer palette float while keeping both panes equal.
-local PALETTE_PANE_WIDTH = math.floor((geo.PALETTE_WIDTH - 2) / 2)
 
 local palette_ns = vim.api.nvim_create_namespace("chroma_palette")
 
----Per-buffer metadata for open palette windows.
----@type table<number, table>
-local palette_buffers = {}
+-- Rows 1-2 hold the column header and a spacer; color rows start at row 3.
+local HEADER_ROWS = 2
+local FIRST_ROW = HEADER_ROWS + 1
+
+local PALETTE_NAME_WIDTH = 18
+local HEX_WIDTH = 10
+---Display width of a left-pane row: `  ██ │ <palette> │ <hex> │`.
+local LEFT_WIDTH = 2 + 2 + 3 + PALETTE_NAME_WIDTH + 3 + HEX_WIDTH + 2
+local MIN_LABEL_WIDTH = 40
+---On a narrow editor the color pane gets narrower first, down to this label width.
+local MIN_VISIBLE_LABEL_WIDTH = 12
+local MIN_HEIGHT, MAX_HEIGHT = 8, 24
+
+-- 'scrollbind' and 'cursorbind' would also bind the user's own windows that
+-- have them set (diff mode sets both), so the panes are synced by hand.
+local PANE_OPTIONS = { cursorline = true, scrollbind = false, cursorbind = false, wrap = false }
 
 local M = {}
 
--- ── Local helper to apply option values ──────────────────────────────────────
-local function apply_options(scope, handle, options)
-	for name, value in pairs(options or {}) do
-		local target = {}
-		target[scope] = handle
-		pcall(vim.api.nvim_set_option_value, name, value, target)
-	end
-end
-
 -- ── Data helpers ─────────────────────────────────────────────────────────────
 
----Build a flat, searchable list of palette/recent items.
+---Build a flat list of palette/recent items with a parseable color.
 ---@param recents_only? boolean
 ---@return table[]
 local function palette_items(recents_only)
 	local items = {}
 	for _, item in ipairs(store.items()) do
-		if not recents_only or item.scope == "recent" then
-			local parsed = color.parse(item.hex)
-			if parsed then
-				item.text = table.concat({
-					item.palette,
-					item.hex,
-					item.label or "",
-					color.format(parsed, "rgb"),
-					color.format(parsed, "hsl"),
-				}, " ")
-				items[#items + 1] = item
-			end
+		if (not recents_only or item.scope == "recent") and color.parse(item.hex) then
+			items[#items + 1] = item
 		end
 	end
 	return items
 end
 
----Render a single palette line with column-aligned segments.
----@param item table
----@return table
-local function palette_line(item)
+---Cut `text` to `width` display cells, marking the cut with `…`.
+---@param text string
+---@param width number
+---@return string
+local function truncate(text, width)
+	if vim.api.nvim_strwidth(text) <= width then
+		return text
+	end
+	return vim.fn.strcharpart(text, 0, width - 1) .. "…"
+end
+
+---Build one left-pane line from `{ text, hl_group? }` cells.
+---@param cells table[]
+---@param row number 0-based row, for the highlight entries.
+---@param hls table[] Receives `{ row, start_col, end_col, hl_group }` entries.
+---@return string
+local function left_line(cells, row, hls)
+	local line = ""
+	for _, cell in ipairs(cells) do
+		if cell[2] then
+			hls[#hls + 1] = { row, #line, #line + #cell[1], cell[2] }
+		end
+		line = line .. cell[1]
+	end
+	return line
+end
+
+---Cells of the left-pane header or of an item row.
+---@param item? table
+---@return table[]
+local function left_cells(item)
+	local divider = { "│", "ChromaBorder" }
+	if not item then
+		return {
+			{ "    " },
+			{ " " },
+			divider,
+			{ " " },
+			{ align("Palette", PALETTE_NAME_WIDTH), "ChromaSelectorTitle" },
+			{ " " },
+			divider,
+			{ " " },
+			{ align("Hex", HEX_WIDTH), "ChromaSelectorTitle" },
+			{ " " },
+			divider,
+		}
+	end
 	local parsed = color.parse(item.hex)
 	local hex = parsed and color.to_hex(parsed, parsed.a < 1) or item.hex
-	local swatch = "██"
-	local before_palette = "  " .. swatch .. " │ "
-	local palette_text = align(item.palette, 18)
-	local before_hex = before_palette .. palette_text .. " │ "
-	local hex_text = align(hex, 10)
-	local prefix = before_hex .. hex_text .. " │ "
-
 	return {
-		line = prefix .. (item.label or ""),
-		prefix = prefix,
-		hex = hex,
-		swatch_start = #"  ",
-		swatch_end = #"  " + #swatch,
-		palette_start = #before_palette,
-		palette_end = #before_palette + #palette_text,
-		hex_start = #before_hex,
-		hex_end = #before_hex + #hex_text,
-		div1_start = #before_palette - 4,
-		div1_end = #before_palette - 1,
-		div2_start = #before_hex - 4,
-		div2_end = #before_hex - 1,
-		div3_start = #prefix - 4,
-		div3_end = #prefix - 1,
+		{ "  " },
+		{ "██", hl_mod.swatch_hl(hex) },
+		{ " " },
+		divider,
+		{ " " },
+		{
+			align(truncate(item.palette, PALETTE_NAME_WIDTH), PALETTE_NAME_WIDTH),
+			item.scope == "recent" and "ChromaAccent" or "ChromaTitle",
+		},
+		{ " " },
+		divider,
+		{ " " },
+		{ align(hex, HEX_WIDTH), "ChromaValue" },
+		{ " " },
+		divider,
 	}
+end
+
+---Replace the content and highlights of a pane buffer.
+---@param buf number
+---@param lines string[]
+---@param hls table[]
+---@param modifiable boolean
+local function set_pane(buf, lines, hls, modifiable)
+	vim.bo[buf].modifiable = true
+	vim.api.nvim_buf_clear_namespace(buf, palette_ns, 0, -1)
+	-- Keep the redraw out of the undo history, so `u` only undoes label edits.
+	local undolevels = vim.bo[buf].undolevels
+	vim.bo[buf].undolevels = -1
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+	vim.bo[buf].undolevels = undolevels
+	for _, h in ipairs(hls) do
+		vim.api.nvim_buf_set_extmark(buf, palette_ns, h[1], h[2], { end_col = h[3], hl_group = h[4] })
+	end
+	vim.bo[buf].modifiable = modifiable
 end
 
 -- ── Footer ───────────────────────────────────────────────────────────────────
@@ -104,687 +152,487 @@ local function palette_footer()
 		{ " copy ", "ChromaFooterDesc" },
 		{ " :w ", "ChromaFooterKey" },
 		{ " save labels ", "ChromaFooterDesc" },
+		{ " ? ", "ChromaFooterKey" },
+		{ " help ", "ChromaFooterDesc" },
 		{ " q ", "ChromaFooterKey" },
 		{ " close ", "ChromaFooterDesc" },
 		{ " ", "ChromaFooter" },
 	}
 end
 
--- ── Floating Input Prompt ───────────────────────────────────────────────────
+-- ── Palette object ───────────────────────────────────────────────────────────
 
----Open a sleek, 1-line floating input window styled like the plugin window.
----@param opts { prompt?: string, default?: string }
----@param on_confirm fun(value?: string)
-local function input_prompt(opts, on_confirm)
-	opts = opts or {}
-	local win
+---@class ChromaPalette
+---@field opts { state?: ChromaState, recents_only?: boolean }
+---@field win ChromaWindow Outer container (not focusable).
+---@field left ChromaWindowChild Swatch / palette / hex pane (read-only).
+---@field right ChromaWindowChild Label pane (editable, saved with `:w`).
+---@field items table[] Items of the last render, in row order.
+---@field closed boolean
+local Palette = {}
+Palette.__index = Palette
 
-	local function confirm(current)
-		local val = vim.api.nvim_buf_get_lines(current.buf, 0, 1, false)[1] or ""
-		current:close()
-		vim.cmd("stopinsert")
-		on_confirm(val)
-	end
+---@param win number?
+---@return boolean
+local function win_valid(win) return win ~= nil and vim.api.nvim_win_is_valid(win) end
 
-	local function cancel(current)
-		current:close()
-		vim.cmd("stopinsert")
-		on_confirm(nil)
-	end
-
-	win = window.new({
-		width = 40,
-		height = 1,
-		title = " " .. (opts.prompt or "Input") .. " ",
-		title_pos = "center",
-		border = "rounded",
-		text = { opts.default or "" },
-		backdrop = false,
-		zindex = 95,
-		keys = {
-			["<cr>"] = { confirm, desc = "Confirm" },
-			["<esc>"] = { cancel, desc = "Cancel" },
-			q = { cancel, desc = "Cancel" },
-		},
-		bo = {
-			buftype = "",
-			bufhidden = "wipe",
-			swapfile = false,
-			modifiable = true,
-		},
-		on_buf = function(current)
-			vim.keymap.set("i", "<cr>", function()
-				confirm(current)
-			end, { buffer = current.buf, silent = true })
-
-			vim.keymap.set("i", "<esc>", function()
-				cancel(current)
-			end, { buffer = current.buf, silent = true })
-		end,
-		on_win = function(current)
-			vim.api.nvim_win_set_cursor(current.win, { 1, #(opts.default or "") })
-			vim.cmd("startinsert!")
-		end,
-	})
+---Whether both panes are still open.
+---@return boolean
+function Palette:valid()
+	return not self.closed
+		and self.left ~= nil
+		and self.right ~= nil
+		and win_valid(self.left.win)
+		and win_valid(self.right.win)
 end
 
--- ── Item resolution ──────────────────────────────────────────────────────────
+function Palette:close() self.win:close() end
 
----Return the store item under the cursor in a palette window.
----@param win ChromaWindow
+---Line number of the cursor in the color pane.
+---@return number
+function Palette:cursor_lnum() return vim.api.nvim_win_get_cursor(self.left.win)[1] end
+
+---Return the item under the cursor of the focused pane.
 ---@return table?
-local function palette_current_item(win)
-	local right_buf = win.right_buf
-	local right_win = win.right_win
-	local model = palette_buffers[right_buf]
-	if not (model and right_win and vim.api.nvim_win_is_valid(right_win)) then
+function Palette:current_item()
+	local pane = vim.api.nvim_get_current_win() == self.right.win and self.right or self.left
+	if not win_valid(pane.win) then
 		return nil
 	end
-
-	local cursor_row = vim.api.nvim_win_get_cursor(right_win)[1] - 1
-	local mark = model.row_marks and model.row_marks[cursor_row]
-	local meta = mark and model.rows[mark]
-	if meta then
-		return meta.item
-	end
-
-	-- Fallback for unexpected edits that move extmarks away from the cached row map.
-	for fallback_mark, fallback_meta in pairs(model.rows) do
-		local pos = vim.api.nvim_buf_get_extmark_by_id(right_buf, palette_ns, fallback_mark, {})
-		if pos and pos[1] == cursor_row then
-			if model.row_marks then
-				model.row_marks[cursor_row] = fallback_mark
-			end
-			return fallback_meta.item
-		end
-	end
-	return nil
+	return self.items[vim.api.nvim_win_get_cursor(pane.win)[1] - HEADER_ROWS]
 end
 
--- Forward-declared render helper
-local palette_render
+---Like `current_item()`, but warn when the cursor is not on a color row.
+---@return table?
+function Palette:require_item()
+	local item = self:current_item()
+	if not item then
+		notify("Move the cursor to a color row", "warn")
+	end
+	return item
+end
+
+---Size the container to the items and the editor, and place both panes.
+function Palette:layout()
+	if not self:valid() then
+		return
+	end
+	local label_width = MIN_LABEL_WIDTH
+	for _, item in ipairs(self.items) do
+		label_width = math.max(label_width, vim.api.nvim_strwidth(item.label or "") + 2)
+	end
+	-- Keep the container inside the editor: border (2) plus a margin (2).
+	label_width = math.max(1, math.min(label_width, vim.o.columns - 4 - LEFT_WIDTH))
+	self.win.opts.width = LEFT_WIDTH + label_width
+	self.win.opts.height = math.min(MAX_HEIGHT, math.max(MIN_HEIGHT, #self.items + HEADER_ROWS + 1))
+	self.win:update()
+	if not self.win:win_valid() then
+		return
+	end
+	local width = vim.api.nvim_win_get_width(self.win.win)
+	local height = vim.api.nvim_win_get_height(self.win.win)
+	local left_width = math.max(1, math.min(LEFT_WIDTH, width - MIN_VISIBLE_LABEL_WIDTH))
+	self.win:place_child(self.left, { row = 0, col = 0, width = left_width, height = height })
+	self.win:place_child(self.right, { row = 0, col = left_width, width = width - left_width, height = height })
+end
+
+---Draw the items into both panes.
+---@param focus? number|table Line number to keep, or an item to put the cursor on.
+function Palette:render(focus)
+	if not self:valid() then
+		return
+	end
+	self.items = palette_items(self.opts.recents_only)
+	if #self.items == 0 then
+		notify("No saved colors yet", "warn")
+		self:close()
+		return
+	end
+
+	local left_hls, right_hls = {}, {}
+	local left_lines = { left_line(left_cells(), 0, left_hls), "" }
+	local right_lines = { " Label", "" }
+	right_hls[1] = { 0, 1, #right_lines[1], "ChromaSelectorTitle" }
+	local focus_lnum = type(focus) == "number" and focus or nil
+
+	for index, item in ipairs(self.items) do
+		local row = HEADER_ROWS + index - 1
+		left_lines[row + 1] = left_line(left_cells(item), row, left_hls)
+		right_lines[row + 1] = " " .. (item.label or "")
+		if item.label and item.label ~= "" then
+			right_hls[#right_hls + 1] = { row, 1, 1 + #item.label, "ChromaMuted" }
+		end
+		local is_focus = type(focus) == "table"
+			and item.key == focus.key
+			and item.scope == focus.scope
+			and item.palette == focus.palette
+		if is_focus then
+			focus_lnum = focus_lnum or row + 1
+		end
+	end
+
+	set_pane(self.left.buf, left_lines, left_hls, false)
+	set_pane(self.right.buf, right_lines, right_hls, true)
+	vim.bo[self.right.buf].modified = false
+
+	self:layout()
+	local lnum = math.min(math.max(focus_lnum or FIRST_ROW, FIRST_ROW), #left_lines)
+	pcall(vim.api.nvim_win_set_cursor, self.left.win, { lnum, 0 })
+	pcall(vim.api.nvim_win_set_cursor, self.right.win, { lnum, 1 })
+end
 
 -- ── Palette actions ──────────────────────────────────────────────────────────
 
----@param win ChromaWindow
-local function palette_close(win)
-	if win.closing then
+---Load the selected color into the picker (or open a picker with it).
+function Palette:use()
+	local item = self:require_item()
+	if not item or self:refuse_unsaved_labels() then
 		return
 	end
-	win.closing = true
-
-	local left_win = win.left_win
-	local right_win = win.right_win
-	local left_buf = win.left_buf
-	local right_buf = win.right_buf
-
-	win.left_win = nil
-	win.right_win = nil
-	win.left_buf = nil
-	win.right_buf = nil
-
-	if win.palette_group then
-		pcall(vim.api.nvim_del_augroup_by_id, win.palette_group)
-		win.palette_group = nil
+	-- A palette opened by command while a picker is open has no state of its own.
+	local state = self.opts.state
+	if not (state and state:is_open()) then
+		state = require("chroma.state").current()
 	end
-
-	if left_win and vim.api.nvim_win_is_valid(left_win) then
-		pcall(vim.api.nvim_win_close, left_win, true)
+	-- Closing gives focus back to the window that opened the palette, so a new
+	-- picker uses that window as its source.
+	self:close()
+	if state and state:is_open() then
+		state.win:focus()
+		-- No format: the hex value is how the palette stores colors, so the
+		-- picker keeps the format that the user chose.
+		state:set_color(item.hex)
+	else
+		require("chroma").open({ value = item.hex })
 	end
-	if right_win and vim.api.nvim_win_is_valid(right_win) then
-		pcall(vim.api.nvim_win_close, right_win, true)
-	end
-	if left_buf and vim.api.nvim_buf_is_valid(left_buf) then
-		palette_buffers[left_buf] = nil
-		pcall(vim.api.nvim_buf_delete, left_buf, { force = true })
-	end
-	if right_buf and vim.api.nvim_buf_is_valid(right_buf) then
-		palette_buffers[right_buf] = nil
-		pcall(vim.api.nvim_buf_delete, right_buf, { force = true })
-	end
-
-	win:close()
 end
 
----@param win ChromaWindow
----@param opts table
-local function palette_use(win, opts)
-	local item = palette_current_item(win)
-	if not item then
-		notify("Move the cursor to a color row", "warn")
-		return
-	end
-
-	local hex = item.hex
-	palette_close(win)
-	vim.schedule(function()
-		-- Lazy-require to avoid circular dependency at load time.
-		local open_fn = require("chroma").open
-		if opts.state and opts.state:is_open() then
-			opts.state:set_color(hex, "hex")
-		else
-			open_fn({ value = hex, format = "hex" })
-		end
-	end)
+---Whether the label pane has edits that `:w` has not saved yet.
+---@return boolean
+function Palette:has_unsaved_labels()
+	return vim.api.nvim_buf_is_valid(self.right.buf) and vim.bo[self.right.buf].modified
 end
 
----@param win ChromaWindow
-local function palette_copy(win)
-	local item = palette_current_item(win)
+---Warn and return true when an action would drop unsaved label edits.
+---
+---Only the keymaps can refuse.  A window close still closes the palette:
+---`:q!` in the label pane, and `:q`, `:close` or `<C-w>c` in the color pane,
+---which has no changes of its own.  `on_close` then warns that the edits are
+---gone.
+---@return boolean
+function Palette:refuse_unsaved_labels()
+	if not self:has_unsaved_labels() then
+		return false
+	end
+	notify("Unsaved label edits: save them with :w, or discard them with :q!", "warn")
+	return true
+end
+
+---Close the palette unless that would drop unsaved label edits.
+function Palette:close_if_saved()
+	if not self:refuse_unsaved_labels() then
+		self:close()
+	end
+end
+
+function Palette:copy()
+	local item = self:require_item()
 	if not item then
-		notify("Move the cursor to a color row", "warn")
 		return
 	end
-	copy_to_clipboard(item.hex)
+	util.copy_to_clipboard(item.hex)
 	store.add_recent(item.hex)
 	notify("Copied " .. item.hex)
-end
-
----@param win ChromaWindow
-local function palette_delete(win)
-	local item = palette_current_item(win)
-	if not item then
-		notify("Move the cursor to a color row", "warn")
-		return
-	end
-	local cursor_lnum = win.right_win and vim.api.nvim_win_is_valid(win.right_win) and vim.api.nvim_win_get_cursor(win.right_win)[1] or nil
-	if store.remove(item) then
-		notify("Removed " .. item.hex)
-		palette_render(win, palette_buffers[win.right_buf].opts, cursor_lnum)
+	-- Copying moves the color to the top of the recents: draw the list again
+	-- and keep the cursor on the copied color.  With unsaved label edits the
+	-- list stays as it is; store actions match colors by value, so its rows
+	-- still act on the right colors.
+	if not self:has_unsaved_labels() then
+		self:render(item)
 	end
 end
 
----@param win ChromaWindow
-local function palette_rename(win)
-	local item = palette_current_item(win)
-	if not item then
-		notify("Move the cursor to a color row", "warn")
+function Palette:delete()
+	local item = self:require_item()
+	if not item or self:refuse_unsaved_labels() then
 		return
 	end
-
-	local cursor_lnum = win.right_win and vim.api.nvim_win_is_valid(win.right_win) and vim.api.nvim_win_get_cursor(win.right_win)[1] or nil
-
-	input_prompt({
-		prompt = "Rename label",
-		default = item.label or "",
-	}, function(new_label)
-		if not new_label then
-			return
-		end
-		if store.rename(item, new_label) then
-			notify("Updated label: " .. (new_label ~= "" and new_label or "[empty]"))
-			palette_render(win, palette_buffers[win.right_buf].opts, cursor_lnum)
-		end
-	end)
+	local lnum = self:cursor_lnum()
+	local removed, saved = store.remove(item)
+	if removed then
+		util.notify_saved("Removed " .. item.hex, saved)
+		self:render(lnum)
+	end
 end
 
----@param win ChromaWindow
-local function palette_move(win)
-	local item = palette_current_item(win)
-	if not item then
-		notify("Move the cursor to a color row", "warn")
+function Palette:move()
+	local item = self:require_item()
+	if not item or self:refuse_unsaved_labels() then
 		return
 	end
-
-	local cursor_lnum = win.right_win and vim.api.nvim_win_is_valid(win.right_win) and vim.api.nvim_win_get_cursor(win.right_win)[1] or nil
-
-	input_prompt({
+	local lnum = self:cursor_lnum()
+	input.prompt({
 		prompt = "Move to palette",
 		default = item.scope == "recent" and "Custom" or item.palette,
-	}, function(new_palette)
-		if not new_palette or vim.trim(new_palette) == "" then
+	}, function(name)
+		if not name or vim.trim(name) == "" then
 			return
 		end
-		if store.move_to_palette(item, new_palette) then
-			notify("Moved to palette: " .. new_palette)
-			palette_render(win, palette_buffers[win.right_buf].opts, cursor_lnum)
+		local moved, saved = store.move_to_palette(item, name)
+		if moved then
+			util.notify_saved(("Moved %s to %s"):format(item.hex, vim.trim(name)), saved)
+			self:render(lnum)
 		end
 	end)
 end
 
----Save labels edited directly in the buffer.
----@param win ChromaWindow
-local function palette_save_labels(win)
-	local right_buf = win.right_buf
-	local model = palette_buffers[right_buf]
-	if not (model and vim.api.nvim_buf_is_valid(right_buf)) then
+---Save labels edited directly in the label pane (`:w`).
+---
+---Each label row belongs to the color on the same row of the color pane, as
+---the panes show it.  The line count must still match, so a deleted or added
+---line cannot shift labels onto other colors.
+function Palette:save_labels()
+	if not self:valid() then
 		return
 	end
-
-	local lines = vim.api.nvim_buf_get_lines(right_buf, 0, -1, false)
-
-	local items_count = 0
-	for _ in pairs(model.rows) do
-		items_count = items_count + 1
-	end
-
-	if #lines ~= items_count + 2 then
+	local lines = vim.api.nvim_buf_get_lines(self.right.buf, 0, -1, false)
+	if #lines ~= #self.items + HEADER_ROWS then
 		notify("Cannot save: line count mismatch. Please reload or undo edits.", "error")
 		return
 	end
 
-	local changed = 0
-	for mark, meta in pairs(model.rows) do
-		local pos = vim.api.nvim_buf_get_extmark_by_id(right_buf, palette_ns, mark, {})
-		local row = pos and pos[1]
-		local line = row and lines[row + 1]
-		if line then
-			local label = vim.trim(line)
-			if label ~= (meta.item.label or "") and store.rename(meta.item, label) then
-				meta.item.label = label ~= "" and label or nil
-				changed = changed + 1
-			end
+	local changes = {}
+	for index, item in ipairs(self.items) do
+		local label = vim.trim(lines[HEADER_ROWS + index])
+		if label ~= (item.label or "") then
+			changes[#changes + 1] = { item = item, label = label }
 		end
 	end
 
-	if changed > 0 then
-		notify(("Saved %d palette labels"):format(changed))
+	local renamed, saved = store.rename_many(changes)
+	if renamed > 0 then
+		util.notify_saved(
+			("Saved %d palette labels"):format(renamed),
+			saved,
+			("Changed %d palette labels"):format(renamed)
+		)
 	else
 		notify("No palette label changes")
 	end
-
-	local cursor_lnum = win.right_win and vim.api.nvim_win_is_valid(win.right_win) and vim.api.nvim_win_get_cursor(win.right_win)[1] or nil
-	palette_render(win, model.opts, cursor_lnum)
+	self:render(self:cursor_lnum())
 end
 
--- ── Buffer rendering ─────────────────────────────────────────────────────────
-
----Render the palette items into the buffer.
----@param win ChromaWindow
----@param opts table
----@param cursor_lnum? number
----@return boolean
-palette_render = function(win, opts, cursor_lnum)
-	local left_buf = win.left_buf
-	local right_buf = win.right_buf
-	if not (left_buf and right_buf and vim.api.nvim_buf_is_valid(left_buf) and vim.api.nvim_buf_is_valid(right_buf)) then
-		return false
+---Keep the panes off the header rows, on the same row and at the same scroll
+---position, following the pane that moved.
+---@param source? number Pane window that moved or scrolled; defaults to the current window.
+function Palette:sync_panes(source)
+	if not self:valid() then
+		return
+	end
+	source = source or vim.api.nvim_get_current_win()
+	local from, to
+	if source == self.left.win then
+		from, to = self.left, self.right
+	elseif source == self.right.win then
+		from, to = self.right, self.left
+	else
+		return
 	end
 
-	local items = palette_items(opts.recents_only)
-	if #items == 0 then
-		notify("No saved colors yet", "warn")
-		-- palette_close owns metadata cleanup after deleting the lifecycle augroup,
-		-- so BufWriteCmd cannot race with partially-cleared palette_buffers entries.
-		palette_close(win)
-		return false
+	-- Label rows start with a spacer; column 1 is the first editable label column.
+	local function column(pane, col) return pane == self.right and math.max(1, col) or 0 end
+	local row, col = unpack(vim.api.nvim_win_get_cursor(from.win))
+	if row < FIRST_ROW then
+		row = FIRST_ROW
+		pcall(vim.api.nvim_win_set_cursor, from.win, { row, column(from, col) })
 	end
-
-	local title = opts.recents_only and "Recent Colors" or "Color Palettes"
-	local h_prefix1 = "     │ "
-	local h_prefix2 = h_prefix1 .. align("Palette", 18) .. " │ "
-	local h_prefix3 = h_prefix2 .. align("Hex", 10) .. " │ "
-
-	local left_header = h_prefix3
-	local right_header = "Label"
-
-	local left_lines = { left_header, "" }
-	local right_lines = { right_header, "" }
-
-	local hls = {
-		{ row = 0, start_col = 0, end_col = #left_header, hl = "ChromaNormal" },
-		{ row = 0, start_col = #h_prefix1 - 4, end_col = #h_prefix1 - 1, hl = "ChromaBorder" },
-		{ row = 0, start_col = #h_prefix2 - 4, end_col = #h_prefix2 - 1, hl = "ChromaBorder" },
-		{ row = 0, start_col = #h_prefix3 - 4, end_col = #h_prefix3 - 1, hl = "ChromaBorder" },
-		{ row = 0, start_col = #h_prefix1, end_col = #h_prefix2 - 4, hl = "ChromaSelectorTitle" },
-		{ row = 0, start_col = #h_prefix2, end_col = #h_prefix3 - 4, hl = "ChromaSelectorTitle" },
-	}
-	local right_hls = {
-		{ row = 0, start_col = 0, end_col = #right_header, hl = "ChromaSelectorTitle" },
-	}
-	local pending = {}
-
-	for _, item in ipairs(items) do
-		local rendered = palette_line(item)
-		local row = #left_lines
-		left_lines[row + 1] = rendered.prefix
-		right_lines[row + 1] = " " .. (item.label or "")
-
-		hls[#hls + 1] = {
-			row = row,
-			start_col = rendered.swatch_start,
-			end_col = rendered.swatch_end,
-			hl = hl_mod.swatch_hl(rendered.hex),
-		}
-		hls[#hls + 1] = {
-			row = row,
-			start_col = rendered.palette_start,
-			end_col = rendered.palette_end,
-			hl = item.scope == "recent" and "ChromaAccent" or "ChromaTitle",
-		}
-		hls[#hls + 1] = { row = row, start_col = rendered.hex_start, end_col = rendered.hex_end, hl = "ChromaValue" }
-		hls[#hls + 1] = {
-			row = row,
-			start_col = rendered.div1_start,
-			end_col = rendered.div1_end,
-			hl = "ChromaBorder",
-		}
-		hls[#hls + 1] = {
-			row = row,
-			start_col = rendered.div2_start,
-			end_col = rendered.div2_end,
-			hl = "ChromaBorder",
-		}
-		hls[#hls + 1] = {
-			row = row,
-			start_col = rendered.div3_start,
-			end_col = rendered.div3_end,
-			hl = "ChromaBorder",
-		}
-		if item.label and item.label ~= "" then
-			right_hls[#right_hls + 1] = { row = row, start_col = 1, end_col = 1 + #item.label, hl = "ChromaMuted" }
+	local to_cursor = vim.api.nvim_win_get_cursor(to.win)
+	if to_cursor[1] ~= row then
+		pcall(vim.api.nvim_win_set_cursor, to.win, { row, column(to, to_cursor[2]) })
+	end
+	local topline = vim.api.nvim_win_call(from.win, vim.fn.winsaveview).topline
+	vim.api.nvim_win_call(to.win, function()
+		if vim.fn.winsaveview().topline ~= topline then
+			vim.fn.winrestview({ topline = topline })
 		end
-		pending[#pending + 1] = {
-			row = row,
-			item = item,
-			hex = rendered.hex,
-		}
-	end
-
-	vim.bo[left_buf].modifiable = true
-	vim.api.nvim_buf_set_lines(left_buf, 0, -1, false, left_lines)
-	vim.api.nvim_buf_clear_namespace(left_buf, palette_ns, 0, -1)
-	for _, h in ipairs(hls) do
-		vim.api.nvim_buf_add_highlight(left_buf, palette_ns, h.hl, h.row, h.start_col, h.end_col)
-	end
-	vim.bo[left_buf].modifiable = false
-
-	vim.bo[right_buf].modifiable = true
-	vim.api.nvim_buf_set_lines(right_buf, 0, -1, false, right_lines)
-	vim.api.nvim_buf_clear_namespace(right_buf, palette_ns, 0, -1)
-	for _, h in ipairs(right_hls) do
-		vim.api.nvim_buf_add_highlight(right_buf, palette_ns, h.hl, h.row, h.start_col, h.end_col)
-	end
-	vim.bo[right_buf].modifiable = true
-	vim.bo[right_buf].modified = false
-
-	local model = palette_buffers[right_buf] or {
-		title = title,
-		opts = opts,
-		rows = {},
-		row_marks = {},
-		first_lnum = 3,
-	}
-	model.rows = {}
-	model.row_marks = {}
-	for _, meta in ipairs(pending) do
-		local left_mark = vim.api.nvim_buf_set_extmark(left_buf, palette_ns, meta.row, 0, { right_gravity = false })
-		local right_mark = vim.api.nvim_buf_set_extmark(right_buf, palette_ns, meta.row, 0, { right_gravity = false })
-		model.rows[right_mark] = {
-			item = meta.item,
-			hex = meta.hex,
-			left_mark = left_mark,
-		}
-		model.row_marks[meta.row] = right_mark
-	end
-	-- Both buffers share the same model table intentionally; row extmarks live in
-	-- their respective panes, while actions may start from either buffer handle.
-	palette_buffers[left_buf] = model
-	palette_buffers[right_buf] = model
-
-	local lnum = math.min(math.max(cursor_lnum or model.first_lnum, model.first_lnum), #left_lines)
-	if win.left_win and vim.api.nvim_win_is_valid(win.left_win) then
-		vim.api.nvim_win_set_cursor(win.left_win, { lnum, 0 })
-	end
-	if win.right_win and vim.api.nvim_win_is_valid(win.right_win) then
-		vim.api.nvim_win_set_cursor(win.right_win, { lnum, 1 })
-	end
-	return true
+	end)
 end
 
--- ── Keymap setup helpers ─────────────────────────────────────────────────────
-
-local function setup_left_keys(win, opts)
-	local left_buf = win.left_buf
-	local map_opts = { buffer = left_buf, silent = true, nowait = true }
-
-	vim.keymap.set("n", "q", function() palette_close(win) end, map_opts)
-	vim.keymap.set("n", "<esc>", function() palette_close(win) end, map_opts)
-	vim.keymap.set("n", "<cr>", function() palette_use(win, opts) end, map_opts)
-
-	vim.keymap.set("n", "y", function() palette_copy(win) end, map_opts)
-
-	vim.keymap.set("n", "dd", function() palette_delete(win) end, map_opts)
-	vim.keymap.set("n", "D", function() palette_delete(win) end, map_opts)
-
-	vim.keymap.set("n", "p", function() palette_move(win) end, map_opts)
-	vim.keymap.set("n", "m", function() palette_move(win) end, map_opts)
-
-	-- Tab to toggle focus to labels
-	vim.keymap.set("n", "<tab>", function()
-		if win.right_win and vim.api.nvim_win_is_valid(win.right_win) then
-			vim.api.nvim_set_current_win(win.right_win)
-		end
-	end, map_opts)
-
-	-- Edit keys: switch to right pane and start editing
-	local start_edit = function()
-		if win.right_win and vim.api.nvim_win_is_valid(win.right_win) then
-			vim.api.nvim_set_current_win(win.right_win)
-			vim.cmd("startinsert!")
-		end
+---@param pane ChromaWindowChild
+function Palette:focus(pane)
+	if win_valid(pane.win) then
+		vim.api.nvim_set_current_win(pane.win)
 	end
-	vim.keymap.set("n", "r", start_edit, map_opts)
-	vim.keymap.set("n", "e", start_edit, map_opts)
-	vim.keymap.set("n", "i", start_edit, map_opts)
-	vim.keymap.set("n", "a", start_edit, map_opts)
-
-	vim.keymap.set("n", "?", function()
-		win:toggle_help({ col_width = 22, key_width = 10 })
-	end, map_opts)
 end
 
-local function setup_right_keys(win, opts)
-	local right_buf = win.right_buf
-	local map_opts = { buffer = right_buf, silent = true, nowait = true }
+function Palette:edit_label()
+	if win_valid(self.right.win) then
+		self:focus(self.right)
+		vim.cmd("startinsert!")
+	end
+end
 
-	vim.keymap.set("n", "q", function() palette_close(win) end, map_opts)
-	vim.keymap.set("n", "<esc>", function() palette_close(win) end, map_opts)
-	vim.keymap.set("n", "<cr>", function() palette_use(win, opts) end, map_opts)
+-- ── Keymaps ──────────────────────────────────────────────────────────────────
 
-	-- Tab to toggle focus back to details
-	vim.keymap.set("n", "<tab>", function()
-		if win.left_win and vim.api.nvim_win_is_valid(win.left_win) then
-			vim.api.nvim_set_current_win(win.left_win)
-		end
-	end, map_opts)
+---Keys of the color pane.
+---@return ChromaWindowKey[]
+function Palette:color_keys()
+	local function edit() self:edit_label() end
+	return {
+		{ "<cr>", function() self:use() end, desc = "Use color" },
+		{ "y", function() self:copy() end, desc = "Copy hex" },
+		{ "dd", function() self:delete() end, desc = "Delete color" },
+		{ "D", function() self:delete() end, desc = "Delete color" },
+		{ "p", function() self:move() end, desc = "Move to palette" },
+		{ "m", function() self:move() end, desc = "Move to palette" },
+		{ "i", edit, desc = "Edit label" },
+		{ "a", edit, desc = "Edit label" },
+		{ "A", edit, desc = "Edit label" },
+		{ "r", edit, desc = "Edit label" },
+		{ "e", edit, desc = "Edit label" },
+		{ "<tab>", function() self:focus(self.right) end, desc = "Switch pane" },
+		{ "?", function() self.win:toggle_help() end, desc = "Help" },
+		{ "q", function() self:close_if_saved() end, desc = "Close" },
+		{ "<esc>", function() self:close_if_saved() end, desc = "Close" },
+	}
+end
 
-	-- Vim editing restrictions to preserve row count and alignment
-	vim.keymap.set("i", "<cr>", "<esc>jA", map_opts)
-	vim.keymap.set("n", "o", "jA", map_opts)
-	vim.keymap.set("n", "O", "kA", map_opts)
-	vim.keymap.set("n", "dd", "0D", map_opts)
+---Edit the label of the row above.  On the first label row there is no row
+---above: `kA` would move into the header spacer, and keys typed fast after it
+---would land there before the cursor guard runs.
+function Palette:edit_previous_label()
+	local row = vim.api.nvim_win_get_cursor(self.right.win)[1]
+	if row > FIRST_ROW then
+		pcall(vim.api.nvim_win_set_cursor, self.right.win, { row - 1, 0 })
+		vim.cmd("startinsert!")
+	end
+end
 
-	vim.keymap.set("n", "?", function()
-		win:toggle_help({ col_width = 22, key_width = 10 })
-	end, map_opts)
+---Keys of the label pane.  Vim editing keys stay available for the labels;
+---the remaps below keep one line per color.
+---@return ChromaWindowKey[]
+function Palette:label_keys()
+	return {
+		{ "<cr>", function() self:use() end, desc = "Use color" },
+		{ "<tab>", function() self:focus(self.left) end, desc = "Switch pane" },
+		{ "?", function() self.win:toggle_help() end, desc = "Help" },
+		{ "q", function() self:close_if_saved() end, desc = "Close" },
+		{ "<esc>", function() self:close_if_saved() end, desc = "Close" },
+		{ "<cr>", "<esc>jA", mode = "i", desc = "Edit next label" },
+		{ "o", "jA", desc = "Edit next label" },
+		{ "O", function() self:edit_previous_label() end, desc = "Edit previous label" },
+		{ "dd", "0lD", desc = "Clear label" },
+	}
+end
+
+---Entries of the help popup: the color pane keys plus the label pane keys.
+---@return ChromaWindowKey[]
+function Palette:help_keys()
+	local help = self:color_keys()
+	vim.list_extend(help, {
+		{ "o <cr>", desc = "Labels: edit next label" },
+		{ "O", desc = "Labels: edit previous label" },
+		{ "dd", desc = "Labels: clear label" },
+		{ ":w", desc = "Labels: save edited labels" },
+	})
+	return help
+end
+
+---Register the autocmds of both panes in the container's augroup.
+function Palette:watch()
+	local group = self.win.augroup
+	vim.api.nvim_create_autocmd("BufWriteCmd", {
+		group = group,
+		buffer = self.right.buf,
+		callback = function() self:save_labels() end,
+	})
+	vim.api.nvim_create_autocmd("CursorMoved", {
+		group = group,
+		buffer = self.left.buf,
+		callback = function() self:sync_panes() end,
+	})
+	vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+		group = group,
+		buffer = self.right.buf,
+		callback = function() self:sync_panes() end,
+	})
+	-- Scrolling without a cursor motion (<C-e>, the mouse wheel).
+	vim.api.nvim_create_autocmd("WinScrolled", {
+		group = group,
+		pattern = { tostring(self.left.win), tostring(self.right.win) },
+		callback = function(args) self:sync_panes(tonumber(args.match)) end,
+	})
 end
 
 -- ── Public API ───────────────────────────────────────────────────────────────
 
 ---Open the palette/recent-color manager.
 ---@param opts? { state?: ChromaState, recents_only?: boolean }
+---@return ChromaPalette?
 function M.open(opts)
 	opts = opts or {}
 	hl_mod.ensure()
-	local items = palette_items(opts.recents_only)
-	if #items == 0 then
+	if #palette_items(opts.recents_only) == 0 then
 		notify("No saved colors yet", "warn")
-		return
+		return nil
 	end
 
-	local title = opts.recents_only and "Recent Colors" or "Color Palettes"
-	local items_count = #items
-	local outer_height = math.min(24, math.max(8, items_count + 3))
+	local self = setmetatable({ opts = opts, items = {}, closed = false }, Palette)
+	local kind = opts.recents_only and "recents" or "palettes"
 
-	-- Create the outer rounded floating container window
-	local outer_win = window.new({
+	-- The container is not focusable: it only frames the two panes.  Closing it
+	-- (or either pane) closes all three and gives focus back to the window that
+	-- opened the palette.
+	self.win = window.new({
 		show = false,
-		text = { "" },
 		ft = "chroma_palette_outer",
-		title = "󰏘  " .. title,
-		title_pos = "center",
+		title = "󰏘  " .. (opts.recents_only and "Recent Colors" or "Color Palettes"),
 		footer = palette_footer(),
-		footer_pos = "center",
 		backdrop = false,
+		focusable = false,
 		zindex = 80,
-		width = geo.PALETTE_WIDTH,
-		height = outer_height,
-		bo = {
-			buftype = "nofile",
-			bufhidden = "wipe",
-			swapfile = false,
-			modifiable = false,
-		},
-		on_close = function(win)
-			palette_close(win)
+		hl_ns = hl_mod.ns,
+		width = LEFT_WIDTH + MIN_LABEL_WIDTH,
+		height = MIN_HEIGHT,
+		bo = { modifiable = false },
+		on_resize = function() self:layout() end,
+		on_close = function()
+			self.closed = true
+			-- The keymaps refuse to close with unsaved label edits, but a window
+			-- close (`:q` in the color pane, `:q!`) cannot be stopped.
+			if self.right and self:has_unsaved_labels() then
+				notify("Unsaved label edits discarded", "warn")
+			end
 		end,
 	})
+	self.win:show()
 
-	outer_win:show()
-
-	-- Child windows are relative to the outer content grid; floating borders sit
-	-- outside that grid, so this height stays correct if the outer border changes.
-	local inner_height = vim.api.nvim_win_get_height(outer_win.win)
-
-	-- Create Left and Right buffers
-	local left_buf = vim.api.nvim_create_buf(false, true)
-	local right_buf = vim.api.nvim_create_buf(false, true)
-
-	pcall(
-		vim.api.nvim_buf_set_name,
-		left_buf,
-		("chroma://palette/%s-%d"):format(opts.recents_only and "recents" or "palettes", outer_win.id)
-	)
-	pcall(
-		vim.api.nvim_buf_set_name,
-		right_buf,
-		("chroma://palette-labels/%s-%d"):format(opts.recents_only and "recents" or "palettes", outer_win.id)
-	)
-
-	apply_options("buf", left_buf, {
-		buftype = "nofile",
-		bufhidden = "wipe",
-		filetype = "chroma_palette",
-		modifiable = false,
-		swapfile = false,
-	})
-	apply_options("buf", right_buf, {
-		buftype = "acwrite",
-		bufhidden = "wipe",
-		filetype = "chroma_palette_labels",
-		modifiable = true,
-		swapfile = false,
-	})
-
-	-- Create child Left and Right windows inside outer container
-	local left_win = vim.api.nvim_open_win(left_buf, true, {
-		relative = "win",
-		win = outer_win.win,
+	self.left = self.win:open_child({
 		row = 0,
 		col = 0,
-		width = PALETTE_PANE_WIDTH,
-		height = inner_height,
-		style = "minimal",
-		border = "none",
-		focusable = true,
-		zindex = 81,
+		width = LEFT_WIDTH,
+		height = MIN_HEIGHT,
+		enter = true,
+		name = ("chroma://palette/%s-%d"):format(kind, self.win.id),
+		bo = { filetype = "chroma_palette", modifiable = false, undolevels = -1 },
+		wo = PANE_OPTIONS,
 	})
-
-	local right_win = vim.api.nvim_open_win(right_buf, false, {
-		relative = "win",
-		win = outer_win.win,
+	self.right = self.win:open_child({
 		row = 0,
-		col = PALETTE_PANE_WIDTH,
-		width = PALETTE_PANE_WIDTH,
-		height = inner_height,
-		style = "minimal",
-		border = "none",
-		focusable = true,
-		zindex = 81,
+		col = LEFT_WIDTH,
+		width = MIN_LABEL_WIDTH,
+		height = MIN_HEIGHT,
+		name = ("chroma://palette-labels/%s-%d"):format(kind, self.win.id),
+		bo = { buftype = "acwrite", filetype = "chroma_palette_labels", modifiable = true },
+		wo = PANE_OPTIONS,
 	})
+	self.win.opts.help = self:help_keys()
 
-	outer_win.left_win = left_win
-	outer_win.left_buf = left_buf
-	outer_win.right_win = right_win
-	outer_win.right_buf = right_buf
-
-	-- Create custom palette_group augroup
-	local palette_group = vim.api.nvim_create_augroup("chroma_palette_lifecycle_" .. outer_win.id, { clear = true })
-	outer_win.palette_group = palette_group
-
-	for _, w in ipairs({ left_win, right_win }) do
-		apply_options("win", w, {
-			cursorline = true,
-			winhighlight = "Normal:ChromaNormal,NormalNC:ChromaNormal",
-		})
-		vim.wo[w].scrollbind = true
-		vim.wo[w].cursorbind = true
-	end
-
-	-- Both buffers share the same model table intentionally so cross-pane cursor
-	-- sync and actions resolve through one set of row metadata.
-	palette_buffers[left_buf] = {
-		title = title,
-		opts = opts,
-		rows = {},
-		row_marks = {},
-		first_lnum = 3,
-	}
-	palette_buffers[right_buf] = palette_buffers[left_buf]
-
-	palette_render(outer_win, opts)
-
-	vim.api.nvim_win_call(left_win, function()
-		vim.cmd("syncbind")
-	end)
-
-	setup_left_keys(outer_win, opts)
-	setup_right_keys(outer_win, opts)
-
-	vim.api.nvim_create_autocmd("BufWriteCmd", {
-		group = palette_group,
-		buffer = right_buf,
-		callback = function()
-			palette_save_labels(outer_win)
-		end,
-	})
-
-	-- Enforce cursor row constraints (prevent cursor on rows 1 and 2)
-	vim.api.nvim_create_autocmd({ "CursorMoved" }, {
-		group = palette_group,
-		buffer = left_buf,
-		callback = function()
-			if not vim.api.nvim_win_is_valid(left_win) then return end
-			local cursor = vim.api.nvim_win_get_cursor(left_win)
-			if cursor[1] < 3 then
-				pcall(vim.api.nvim_win_set_cursor, left_win, { 3, 0 })
-			end
-		end,
-	})
-
-	vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
-		group = palette_group,
-		buffer = right_buf,
-		callback = function()
-			if not vim.api.nvim_win_is_valid(right_win) then return end
-			local cursor = vim.api.nvim_win_get_cursor(right_win)
-			if cursor[1] < 3 then
-				-- Label rows start with a protected spacer; column 1 is the first
-				-- editable label column, unlike the read-only left pane's column 0.
-				pcall(vim.api.nvim_win_set_cursor, right_win, { 3, math.max(1, cursor[2]) })
-			end
-		end,
-	})
-
-	-- Intercept child window closes to clean up outer/sibling windows
-	vim.api.nvim_create_autocmd("WinClosed", {
-		group = palette_group,
-		pattern = { tostring(left_win), tostring(right_win) },
-		callback = function()
-			palette_close(outer_win)
-		end,
-	})
+	self:render()
+	self.win:map_keys(self.left.buf, self:color_keys())
+	self.win:map_keys(self.right.buf, self:label_keys())
+	self:watch()
+	return self
 end
 
 return M
