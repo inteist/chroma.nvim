@@ -18,33 +18,35 @@ local highlights_ready = false
 
 ---Define Color Picker highlight groups from the active colorscheme.
 ---
----The groups are reapplied on `ColorScheme` so the picker remains visually
----consistent with the rest of the config while still keeping strong contrast
----for swatches, active controls and key hints.
+---The groups are reapplied on `ColorScheme`.  A colorscheme clears all groups
+---with `:hi clear` first, so the `default = true` definitions take effect
+---again, while groups the user or the colorscheme defined are kept.
 function M.set_highlights()
 	local fg = util.theme_color("Normal", "fg", "#e5e5e5")
 	local bg = util.theme_color("NormalFloat", "bg", util.theme_color("Normal", "bg", "#161616"))
 	local muted = util.theme_color("Comment", "fg", "#0096f0")
 	local accent = util.theme_color("Keyword", "fg", "#e572d3")
-	local cyan = util.theme_color("Special", "fg", "#7cd5ff")
 	local border = util.theme_color("FloatBorder", "fg", "#3a3a3a")
 	local selection = util.theme_color("Visual", "bg", "#2c5b96")
 
-	set_hl("ChromaNormal", { fg = fg, bg = bg })
-	set_hl("ChromaBorder", { fg = border, bg = bg })
-	set_hl("ChromaTitle", { fg = accent, bg = bg, bold = true })
-	set_hl("ChromaSelectorTitle", { fg = "#0096f0", bg = bg, bold = true })
-	set_hl("ChromaAccent", { fg = accent, bg = bg, bold = true })
-	set_hl("ChromaCyan", { fg = cyan, bg = bg })
-	set_hl("ChromaMuted", { fg = muted, bg = bg })
-	set_hl("ChromaKey", { fg = bg, bg = accent, bold = true })
-	set_hl("ChromaValue", { fg = fg, bg = bg })
-	set_hl("ChromaActive", { fg = fg, bg = selection, bold = true })
-	set_hl("ChromaBarEmpty", { fg = border, bg = bg })
-	set_hl("ChromaFooter", { fg = muted, bg = bg })
-	set_hl("ChromaFooterKey", { fg = muted, bg = bg, bold = true })
-	set_hl("ChromaFooterDesc", { fg = "#666666", bg = bg })
-	set_hl("ChromaBackdrop", { bg = "#000000" })
+	local function theme(name, spec)
+		spec.default = true
+		util.set_hl(name, spec)
+	end
+
+	theme("ChromaNormal", { fg = fg, bg = bg })
+	theme("ChromaBorder", { fg = border, bg = bg })
+	theme("ChromaTitle", { fg = accent, bg = bg, bold = true })
+	theme("ChromaSelectorTitle", { fg = "#0096f0", bg = bg, bold = true })
+	theme("ChromaAccent", { fg = accent, bg = bg, bold = true })
+	theme("ChromaMuted", { fg = muted, bg = bg })
+	theme("ChromaValue", { fg = fg, bg = bg })
+	theme("ChromaActive", { fg = fg, bg = selection, bold = true })
+	theme("ChromaBarEmpty", { fg = border, bg = bg })
+	theme("ChromaFooter", { fg = muted, bg = bg })
+	theme("ChromaFooterKey", { fg = muted, bg = bg, bold = true })
+	theme("ChromaFooterDesc", { fg = "#666666", bg = bg })
+	theme("ChromaBackdrop", { bg = "#000000" })
 	highlights_ready = true
 end
 
