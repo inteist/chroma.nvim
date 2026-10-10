@@ -415,6 +415,11 @@ function State:move_field(dx, dy, large)
 	local x = clamp(self.field_x + (dx or 0) * step, 1, geo.COLOR_FIELD_WIDTH)
 	local y = clamp(self.field_y + (dy or 0) * step, 1, geo.COLOR_FIELD_HEIGHT)
 	self.field_active = true
+	if x == self.field_x and y == self.field_y then
+		-- At the edge of the field: nothing changes, so nothing is written.
+		self:render()
+		return
+	end
 	self:set_color(
 		geo.color_field_color(self.hue, x, y, self.color.a),
 		nil,
@@ -486,6 +491,7 @@ function State:set_color(value, fmt, opts)
 		notify("Could not parse color", "error")
 		return
 	end
+	local previous_color, previous_format = self.color, self.format
 	self.color = parsed
 	if opts.hue then
 		self.hue = (((opts.hue % 360) + 360) % 360)
@@ -502,7 +508,9 @@ function State:set_color(value, fmt, opts)
 	if fmt and self:accepts_format(fmt) then
 		self.format = fmt
 	end
-	self.changed = true
+	if not color.equal(previous_color, parsed) or previous_format ~= self.format then
+		self.changed = true
+	end
 	self:render()
 	self.preview()
 end

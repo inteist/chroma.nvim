@@ -361,6 +361,12 @@ function M.normalize(c)
 	}
 end
 
+---Whether two colors have the same channels.
+---@param a DotconfigColor
+---@param b DotconfigColor
+---@return boolean
+function M.equal(a, b) return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a end
+
 ---Return a stable lowercase `#rrggbb` string for a color.
 ---@param c DotconfigColor
 ---@param include_alpha? boolean Include alpha as `#rrggbbaa`.
