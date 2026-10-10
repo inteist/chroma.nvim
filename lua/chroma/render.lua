@@ -84,9 +84,7 @@ end
 local function hue_slider_parts()
 	local parts = {}
 	for index, hue in ipairs(geo.hue_sections) do
-		local group = ("ChromaHue%03d"):format(index)
-		util.set_hl(group, { fg = color.to_hex(color.from_hsl(hue, 100, 50, 1), false) })
-		parts[#parts + 1] = { string.rep("█", geo.HUE_SEGMENT_WIDTH), group }
+		parts[#parts + 1] = { string.rep("█", geo.HUE_SEGMENT_WIDTH), hl_mod.hue_hl(index, hue) }
 	end
 	return parts
 end
@@ -112,15 +110,11 @@ end
 ---@return table[]
 local function color_field_parts(state, row)
 	local parts = {}
-	local position = {
-		x = state.field_x or geo.color_field_position(state.color).x,
-		y = state.field_y or geo.color_field_position(state.color).y,
-	}
 	for x = 1, geo.COLOR_FIELD_WIDTH do
-		local active = x == position.x and row == position.y
+		local active = x == state.field_x and row == state.field_y
 		parts[#parts + 1] = {
 			active and "◆" or "█",
-			hl_mod.color_field_hl(state.hue, x, row, active, state.color.a),
+			active and hl_mod.field_cursor_hl(state.hue, x, row) or hl_mod.field_hl(x, row),
 		}
 	end
 	return parts
@@ -130,9 +124,9 @@ end
 ---@param def table Channel definition.
 ---@param value number Current channel value.
 ---@param width number Slider width in cells.
----@param current DotconfigColor
+---@param model ChromaSliderModel
 ---@return table[]
-local function slider_parts(def, value, width, current)
+local function slider_parts(def, value, width, model)
 	if def.key == "h" then
 		return hue_slider_parts()
 	end
@@ -146,7 +140,7 @@ local function slider_parts(def, value, width, current)
 	for index = 1, width do
 		local segment_ratio = rgb_slider and index / width or (width == 1 and 1 or (index - 1) / (width - 1))
 		if index <= fill then
-			parts[#parts + 1] = { "█", hl_mod.slider_hl(def, index, segment_ratio, current) }
+			parts[#parts + 1] = { "█", hl_mod.slider_hl(def, index, segment_ratio, model) }
 		else
 			parts[#parts + 1] = rgb_slider and { " " } or { "░", "ChromaBarEmpty" }
 		end
@@ -243,6 +237,7 @@ local function build_model(state)
 		{ "hjkl or arrows to adjust saturation", "ChromaMuted" },
 	})
 	local field_prefix_text = "  " .. "  " .. align("", 11) .. "  "
+	hl_mod.define_field(state.hue)
 	for row = 1, geo.COLOR_FIELD_HEIGHT do
 		local prefix = { { "  " }, { "  " }, { align("", 11) }, { "  " } }
 		local field_row = #lines
@@ -261,6 +256,14 @@ local function build_model(state)
 		{ "  Channels", "ChromaTitle" },
 		{ "  (hjkl or arrows to adjust values)", "ChromaMuted" },
 	})
+	---@type ChromaSliderModel
+	local model = {
+		color = state.color,
+		hue = state.hue,
+		s = state.hsl.s,
+		l = state.hsl.l,
+		bg = geo.slider_background(),
+	}
 	for index, def in ipairs(color.channel_defs) do
 		local value = def.key == "h" and state.hue or color.channel_value(state.color, def.key)
 		local selected = not state.field_active and index == state.channel_index
@@ -274,10 +277,8 @@ local function build_model(state)
 			{ selected and "▸ " or "  ", selected and "ChromaAccent" or "ChromaMuted" },
 		}
 		vim.list_extend(parts, channel_label_parts(def.label, selected))
-		vim.list_extend(parts, {
-			{ "  " },
-		})
-		vim.list_extend(parts, slider_parts(def, value, geo.CHANNEL_SLIDER_WIDTH, state.color))
+		parts[#parts + 1] = { "  " }
+		vim.list_extend(parts, slider_parts(def, value, geo.CHANNEL_SLIDER_WIDTH, model))
 		vim.list_extend(parts, {
 			{ "  " },
 			{
@@ -553,6 +554,7 @@ function M.show(state)
 				desc = "Help",
 			},
 		},
+		hl_ns = hl_mod.ns,
 		on_close = function()
 			if state_mod.current() == state and not state.closed then
 				state:cancel(false)
