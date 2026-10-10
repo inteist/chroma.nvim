@@ -1002,35 +1002,40 @@ local overlaps
 -- Attempt to register a candidate span [start_idx, end_idx] as a colour
 -- match.  Skips the candidate if it overlaps an already-registered match,
 -- then parses the text and enriches the match with a replacement span
--- (for prefixed tuples) when applicable.
+-- (for prefixed and bare tuples) when applicable.  Returns true when the
+-- candidate was registered.
 local function add_match(matches, line, start_idx, end_idx)
 	local candidate = { start_col = start_idx - 1, end_col = end_idx }
 	for _, existing in ipairs(matches) do
 		if overlaps(candidate, existing) then
-			return
+			return false
 		end
 	end
 
 	local text = line:sub(start_idx, end_idx)
 	local color, fmt = M.parse(text)
-	if color then
-		local match = {
-			start_col = candidate.start_col,
-			end_col = candidate.end_col,
-			text = text,
-			color = color,
-			format = fmt,
-		}
-		local span = M.replacement_span(text, fmt)
-		if span then
-			match.replace_start_col = candidate.start_col + span.start_col
-			match.replace_end_col = candidate.start_col + span.end_col
-			match.replace_mode = span.mode
-			match.replace_text = line:sub(match.replace_start_col + 1, match.replace_end_col)
-			match.replace_suffix_len = span.suffix_len or 0
-		end
-		matches[#matches + 1] = match
+	if not color then
+		return false
 	end
+
+	local match = {
+		start_col = candidate.start_col,
+		end_col = candidate.end_col,
+		text = text,
+		color = color,
+		format = fmt,
+	}
+	local span = M.replacement_span(text, fmt)
+	if span then
+		match.replace_start_col = candidate.start_col + span.start_col
+		match.replace_end_col = candidate.start_col + span.end_col
+		match.replace_mode = span.mode
+		match.replace_text = line:sub(match.replace_start_col + 1, match.replace_end_col)
+		match.replace_suffix_len = span.suffix_len or 0
+		match.replace_bare = span.bare
+	end
+	matches[#matches + 1] = match
+	return true
 end
 
 -- Return true when two match spans [start_col, end_col) overlap.
@@ -1088,26 +1093,33 @@ function M.find_all(line)
 		if not s then
 			break
 		end
-		add_match(matches, line, s, e)
-		start = e + 1
+		if add_match(matches, line, s, e) then
+			start = e + 1
+		else
+			-- Not a color call (for example `linear-gradient(...)`): continue
+			-- inside its arguments, so nested color calls keep their prefix.
+			start = line:find("%(", s) + 1
+		end
 	end
 
-	-- Scan for bare parenthesised tuples `(...)`. Function-style values with
-	-- known or arbitrary identifier prefixes are captured by the pass above, so
-	-- overlap checks prevent this pass from returning only their inner args. We
-	-- walk one `(` at a time; `%b()` ensures we only match balanced pairs. For
-	-- typical source lines this is O(n); pathological lines with many unmatched
-	-- `(` characters could be quadratic, but that is not a realistic concern
-	-- for colour literal scanning.
+	-- Scan for bare parenthesised tuples `(...)`. A `(` directly after a name
+	-- opens call arguments, which the pass above handles, so it is skipped
+	-- here. We walk one `(` at a time; `%b()` ensures we only match balanced
+	-- pairs. For typical source lines this is O(n); pathological lines with
+	-- many unmatched `(` characters could be quadratic, but that is not a
+	-- realistic concern for colour literal scanning.
 	start = 1
 	while true do
 		local s = line:find("%(", start)
 		if not s then
 			break
 		end
-		local balanced_start, e = line:find("%b()", s)
-		if balanced_start == s and e then
-			add_match(matches, line, s, e)
+		local before = neighbours(line, s, s)
+		if not before:match("[%w_]") then
+			local balanced_start, e = line:find("%b()", s)
+			if balanced_start == s and e then
+				add_match(matches, line, s, e)
+			end
 		end
 		start = s + 1
 	end
