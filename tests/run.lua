@@ -479,6 +479,165 @@ test("wrapper targets only switch between formats with the same argument order",
 	state:cancel()
 end)
 
+-- ── Live preview and cancel ──────────────────────────────────────────────────
+
+test("opening and cancelling leaves the source text untouched", function()
+	local chroma = setup_chroma()
+	for _, case in ipairs({
+		{ "color: #FFF;", "#FFF" },
+		{ "color: red;", "red" },
+		{ "color: hsl(200, 33%, 47%);", "hsl" },
+	}) do
+		local buf = edit_lines({ case[1] }, case[2])
+		local state = chroma.open_under_cursor()
+		assert_true(state ~= nil, "picker should open on " .. case[1])
+		assert_eq(case[1], line_of(buf), "opening must not rewrite the text")
+		state:cancel()
+		assert_eq(case[1], line_of(buf), "cancel must keep the text")
+		assert_false(vim.bo[buf].modified, "the buffer must stay unmodified: " .. case[1])
+	end
+end)
+
+test("cancel after live changes restores the text and the modified flag", function()
+	local chroma = setup_chroma()
+	local buf = edit_lines({ "bg = #336699;" }, "#336699")
+	local state = chroma.open_under_cursor()
+	state:set_color("#ff0000")
+	assert_eq("bg = #ff0000;", line_of(buf), "live preview should write the new color")
+	assert_true(vim.bo[buf].modified)
+	state:cancel()
+	assert_eq("bg = #336699;", line_of(buf))
+	assert_false(vim.bo[buf].modified, "only the picker changed the buffer, so it is unmodified again")
+end)
+
+test("live preview follows the target when text before it changes", function()
+	local chroma = setup_chroma()
+	local buf = edit_lines({ "a: #336699; b: 1" }, "#336699")
+	local state = chroma.open_under_cursor()
+	vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "xx" })
+	state:set_color("#ff0000")
+	assert_eq("xxa: #ff0000; b: 1", line_of(buf))
+	state:cancel()
+	assert_eq("xxa: #336699; b: 1", line_of(buf))
+	assert_true(vim.bo[buf].modified, "an edit that the picker did not make keeps the buffer modified")
+end)
+
+test("a deleted target is never written into other text", function()
+	local chroma = setup_chroma()
+	local buf = edit_lines({ "bg = #336699;", "other line", "third" }, "#336699")
+	local state = chroma.open_under_cursor()
+	vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+	state:set_color("#ff0000")
+	state:cancel()
+	assert_eq({ "other line", "third" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "cancel after a line delete")
+
+	buf = edit_lines({ "a: #336699; b: 1" }, "#336699")
+	state = chroma.open_under_cursor()
+	vim.api.nvim_buf_set_text(buf, 0, 3, 0, 10, { "" })
+	local messages = capture_notify(function() state:confirm() end)
+	assert_eq("a: ; b: 1", line_of(buf), "confirm after the color text was deleted")
+	assert_eq(vim.log.levels.WARN, messages[#messages].level, "the user should learn that nothing was written")
+end)
+
+test("confirm inserts at the cursor position, which follows edits", function()
+	local chroma = setup_chroma()
+	local buf = edit_lines({ "first line", "second" }, "line")
+	local state = chroma.open({ value = "#123456" })
+	vim.api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "xx" })
+	state:confirm()
+	assert_eq("xxfirst #123456line", line_of(buf))
+
+	buf = edit_lines({ "first line", "second" }, "line")
+	state = chroma.open({ value = "#123456" })
+	vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+	state:confirm()
+	assert_eq({ "second" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false), "no insert into another line")
+end)
+
+-- ── Picker state ─────────────────────────────────────────────────────────────
+
+test("hue steps keep saturation and lightness", function()
+	local chroma = setup_chroma()
+	local color = require("chroma.color")
+	local state = chroma.open({ value = "#7a5c3d", live_preview = false, insert_on_confirm = false })
+	local before = color.to_hsl(state.color)
+	state:select_channel("h")
+	state:adjust(1)
+	state:adjust(-1)
+	local after = color.to_hsl(state.color)
+	assert_near(before.s, after.s, 1, "saturation")
+	assert_near(before.l, after.l, 1, "lightness")
+	state:cancel()
+end)
+
+test("saturation steps are not lost on dark colors", function()
+	local chroma = setup_chroma()
+	local state = chroma.open({ value = "hsl(0, 20%, 3%)", live_preview = false, insert_on_confirm = false })
+	local start = state:channel_value("s")
+	state:select_channel("s")
+	for _ = 1, 10 do
+		state:adjust(1)
+	end
+	assert_near(start + 10, state:channel_value("s"), 0.01, "each step must move the slider")
+	state:cancel()
+end)
+
+test("the cursor follows the selected control", function()
+	local chroma = setup_chroma()
+	local state = chroma.open({ value = "#336699" })
+	local function cursor_line()
+		local row = vim.api.nvim_win_get_cursor(state.win.win)[1]
+		return vim.api.nvim_buf_get_lines(state.win.buf, row - 1, row, false)[1]
+	end
+	state:select_channel("a")
+	assert_true(cursor_line():find("Alpha", 1, true) ~= nil, "cursor should be on the Alpha row")
+	state:select_field()
+	assert_true(cursor_line():find("◆", 1, true) ~= nil, "cursor should be on the field cursor row")
+	state:cancel()
+end)
+
+test("a second open focuses the open picker", function()
+	local chroma = setup_chroma()
+	local first = chroma.open({ value = "#111111" })
+	vim.cmd("wincmd p")
+	local second = chroma.open({ value = "#222222" })
+	assert_true(first == second, "no second picker should open")
+	assert_eq(first.win.win, vim.api.nvim_get_current_win())
+	assert_eq("#222222", require("chroma.color").to_hex(first.color), "the value goes into the open picker")
+	local count = 0
+	for _, float in ipairs(floats()) do
+		count = count + (float.ft == "chroma" and 1 or 0)
+	end
+	assert_eq(1, count)
+	first:cancel()
+end)
+
+test("a picker opened from Insert mode starts in Normal mode", function()
+	local chroma = setup_chroma()
+	edit_lines({ "color: " })
+	vim.keymap.set("i", "<c-k>", "<cmd>lua require('chroma').open({ value = '#336699' })<cr>")
+	-- `feedkeys(..., "x!")` waits while Insert mode is active.  The timer ends a
+	-- picker that stays in Insert mode, so the test fails instead of blocking.
+	local stuck = false
+	local timer = vim.defer_fn(function()
+		if vim.api.nvim_get_mode().mode:find("^i") then
+			stuck = true
+			vim.cmd("stopinsert")
+		end
+	end, 500)
+	feed("A<c-k>", true)
+	timer:stop()
+	timer:close()
+	vim.keymap.del("i", "<c-k>")
+	assert_false(stuck, "the picker stayed in Insert mode")
+	assert_eq("chroma", vim.bo.filetype)
+	assert_eq("n", vim.api.nvim_get_mode().mode)
+	local state = chroma.current()
+	feed("l")
+	assert_true(state.changed, "picker keys must work")
+	state:cancel()
+end)
+
 -- ── Picker window ────────────────────────────────────────────────────────────
 
 test("window helper manages lifecycle, keymaps, title, and help", function()
@@ -635,6 +794,30 @@ test("palette buffer supports saving label edits via BufWriteCmd in nested layou
 	pcall(vim.api.nvim_win_close, outer.win, true)
 end)
 
+test("open() with a value uses the format of the value in an open picker", function()
+	local chroma = setup_chroma()
+	local state = chroma.open({ value = "#336699" })
+	assert_eq("hex", state.format)
+	chroma.open({ value = "rgb(10, 20, 30)" })
+	assert_eq("#0a141e", require("chroma.color").to_hex(state.color))
+	assert_eq("rgb", state.format, "like a new picker and the picker's own i prompt")
+	chroma.open({ value = "hsl(0, 100%, 50%)", format = "hex" })
+	assert_eq("hex", state.format, "an explicit format wins")
+	state:cancel()
+end)
+
+test("closing a picker from another window keeps focus there", function()
+	local chroma = setup_chroma()
+	local source_win = vim.api.nvim_get_current_win()
+	vim.cmd("vnew")
+	local other_win = vim.api.nvim_get_current_win()
+	vim.api.nvim_set_current_win(source_win)
+	local state = chroma.open({ value = "#336699" })
+	vim.api.nvim_set_current_win(other_win)
+	state:cancel()
+	assert_eq(other_win, vim.api.nvim_get_current_win(), "focus must stay in the window the user moved to")
+end)
+
 -- ── Store ────────────────────────────────────────────────────────────────────
 
 test("store edits hit the right color after the list changed", function()
@@ -678,6 +861,13 @@ test("a palette file with unexpected value types still loads", function()
 	assert_eq(1, #items)
 	assert_eq({ "#123456", "5", "Custom" }, { items[1].hex, items[1].label, items[1].palette })
 	store.setup({ path = vim.fn.tempname() })
+end)
+
+-- ── Commands and highlights ──────────────────────────────────────────────────
+
+test(":ColorPickerCopy completes matching format names", function()
+	setup_chroma()
+	assert_eq({ "hsl", "hsla", "hsv" }, vim.fn.getcompletion("ColorPickerCopy hs", "cmdline"))
 end)
 
 -- ── Integration ──────────────────────────────────────────────────────────────
