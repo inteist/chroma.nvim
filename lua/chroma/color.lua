@@ -127,9 +127,11 @@ end
 
 -- Parse a hex colour string in any common notation: #rgb, #rgba, #rrggbb,
 -- #rrggbbaa, 0xRRGGBB, or 0xAARRGGBB.  Returns (color, format) or nil.
+-- The `#` or `0x` prefix is required, so words such as `add` or numbers such
+-- as `123` are not colors.
 local function parse_hex(value)
 	local text = trim(value):lower()
-	local hex = text:match("^#?([%da-f]+)$")
+	local hex = text:match("^#([%da-f]+)$")
 	local is_0x = false
 	if not hex then
 		hex = text:match("^0x([%da-f]+)$")
@@ -793,6 +795,23 @@ function M.parse(value)
 	end
 
 	return nil, nil, ("could not parse color value: %s"):format(value)
+end
+
+---Parse a color that the user typed or configured (a command argument, the
+---input prompt, `default_color`).  Unlike `parse()`, this also accepts hex
+---digits without `#` (`7cd5ff`), because the user already said that the
+---value is a color.  Color detection in buffers keeps using `parse()`.
+---@param value string
+---@return DotconfigColor? color
+---@return string? format
+---@return string? error
+function M.parse_input(value)
+	local text = trim(value)
+	local digits = #text
+	if text:match("^%x+$") and (digits == 3 or digits == 4 or digits == 6 or digits == 8) then
+		return M.parse("#" .. text)
+	end
+	return M.parse(text)
 end
 
 -- Format a number as a rounded percentage string (e.g. 75 → "75%").
