@@ -213,6 +213,35 @@ test("input prompt floats above the picker and gives focus back", function()
 	state:cancel()
 end)
 
+test("keys typed after <cr> in the prompt reach the picker", function()
+	local chroma = setup_chroma()
+	local state = chroma.open({ value = "#336699", live_preview = false })
+	-- One burst, like a macro or pasted input: `?` must run in the picker.
+	feed("i<c-u>#00ff00<cr>?")
+	assert_eq("#00ff00", require("chroma.color").to_hex(state.color))
+	assert_true(valid_win(state.win.help_win), "? should open the picker help")
+	assert_eq(state.win.win, vim.api.nvim_get_current_win())
+	assert_eq("n", vim.api.nvim_get_mode().mode)
+	state:cancel()
+end)
+
+test("save to palette asks for the name and the label, both in Insert mode", function()
+	local chroma = setup_chroma()
+	local state = chroma.open({ value = "#336699", live_preview = false })
+	-- `<c-u>` only clears the default text when the prompt is in Insert mode.
+	feed("a<c-u>Nested<cr><c-u>my label<cr>")
+	local saved
+	for _, item in ipairs(require("chroma.store").items()) do
+		if item.palette == "Nested" then
+			saved = { item.hex, item.label }
+		end
+	end
+	assert_eq({ "#336699", "my label" }, saved)
+	assert_eq(state.win.win, vim.api.nvim_get_current_win(), "focus should return to the picker")
+	assert_eq("n", vim.api.nvim_get_mode().mode)
+	state:cancel()
+end)
+
 test("typed and configured colors accept hex digits without #", function()
 	local chroma = setup_chroma({ default_color = "7cd5ff" })
 	local state = chroma.open()
