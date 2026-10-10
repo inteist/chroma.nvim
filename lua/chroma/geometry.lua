@@ -115,9 +115,7 @@ end
 ---@param amount number 0..1
 ---@param key string `"r"`, `"g"`, or `"b"`.
 ---@return number
-function M.blend_channel(fg, bg, amount, key)
-	return math.floor(bg[key] + (fg[key] - bg[key]) * amount + 0.5)
-end
+function M.blend_channel(fg, bg, amount, key) return math.floor(bg[key] + (fg[key] - bg[key]) * amount + 0.5) end
 
 ---Return the slider background color derived from the active theme.
 ---@return DotconfigColor

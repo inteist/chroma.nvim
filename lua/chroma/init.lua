@@ -12,9 +12,7 @@ M.color = color
 
 local commands_created = false
 
-local function create_user_command(name, callback, opts)
-	pcall(vim.api.nvim_create_user_command, name, callback, opts)
-end
+local function create_user_command(name, callback, opts) pcall(vim.api.nvim_create_user_command, name, callback, opts) end
 
 local function format_complete()
 	return color.formats
@@ -30,9 +28,7 @@ end
 
 ---Open the palette manager.
 ---@param opts? table
-function M.palettes(opts)
-	return palette.open(opts)
-end
+function M.palettes(opts) return palette.open(opts) end
 
 ---Prompt for a color string and open it in the picker.
 function M.input()
@@ -77,9 +73,7 @@ end
 
 ---Return the active picker state for advanced user customization.
 ---@return ChromaState?
-function M.current()
-	return state_mod.current()
-end
+function M.current() return state_mod.current() end
 
 ---Set highlight groups (re-exported for the ColorScheme autocmd).
 M.set_highlights = highlights.set_highlights
@@ -94,47 +88,55 @@ local function create_commands()
 	end
 	commands_created = true
 
-	create_user_command("ColorPicker", function(cmd)
-		M.open({
-			value = cmd.args ~= "" and cmd.args or nil,
-			selection = cmd.range > 0,
-		})
-	end, {
-		nargs = "?",
-		range = true,
-		desc = "Open Chroma, optionally seeded with a color value",
-	})
+	create_user_command(
+		"ColorPicker",
+		function(cmd)
+			M.open({
+				value = cmd.args ~= "" and cmd.args or nil,
+				selection = cmd.range > 0,
+			})
+		end,
+		{
+			nargs = "?",
+			range = true,
+			desc = "Open Chroma, optionally seeded with a color value",
+		}
+	)
 
-	create_user_command("ColorPickerInput", function()
-		M.input()
-	end, { desc = "Prompt for a color value and open the picker" })
+	create_user_command(
+		"ColorPickerInput",
+		function() M.input() end,
+		{ desc = "Prompt for a color value and open the picker" }
+	)
 
-	create_user_command("ColorPickerPalettes", function()
-		M.palettes()
-	end, { desc = "Open saved color palettes" })
+	create_user_command("ColorPickerPalettes", function() M.palettes() end, { desc = "Open saved color palettes" })
 
-	create_user_command("ColorPickerCursor", function(cmd)
-		M.open_under_cursor({ selection = cmd.range > 0 })
-	end, {
+	create_user_command("ColorPickerCursor", function(cmd) M.open_under_cursor({ selection = cmd.range > 0 }) end, {
 		range = true,
 		desc = "Open the color picker for the color under cursor or selection",
 	})
 
-	create_user_command("ColorPickerRecents", function()
-		M.palettes({ recents_only = true })
-	end, { desc = "Open recently used colors" })
+	create_user_command(
+		"ColorPickerRecents",
+		function() M.palettes({ recents_only = true }) end,
+		{ desc = "Open recently used colors" }
+	)
 
-	create_user_command("ColorPickerCopy", function(cmd)
-		M.copy_under_cursor({
-			selection = cmd.range > 0,
-			format = cmd.args ~= "" and cmd.args or nil,
-		})
-	end, {
-		nargs = "?",
-		range = true,
-		complete = format_complete,
-		desc = "Copy the color under cursor or selection, optionally converted to a format",
-	})
+	create_user_command(
+		"ColorPickerCopy",
+		function(cmd)
+			M.copy_under_cursor({
+				selection = cmd.range > 0,
+				format = cmd.args ~= "" and cmd.args or nil,
+			})
+		end,
+		{
+			nargs = "?",
+			range = true,
+			complete = format_complete,
+			desc = "Copy the color under cursor or selection, optionally converted to a format",
+		}
+	)
 end
 
 ---Configure the color picker modules, persistence and user commands.

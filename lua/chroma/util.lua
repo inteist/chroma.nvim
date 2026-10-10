@@ -71,9 +71,7 @@ end
 ---Pcall-wrapped `nvim_set_hl` — silently ignores errors.
 ---@param name string
 ---@param spec table
-function M.set_hl(name, spec)
-	pcall(vim.api.nvim_set_hl, 0, name, spec)
-end
+function M.set_hl(name, spec) pcall(vim.api.nvim_set_hl, 0, name, spec) end
 
 ---Create a leading-edge throttle wrapper.
 ---
@@ -117,9 +115,7 @@ function M.throttle(fn, ms)
 			timer = nil
 			close_timer(handle)
 			if args then
-				vim.schedule(function()
-					invoke(args)
-				end)
+				vim.schedule(function() invoke(args) end)
 			end
 		end)
 	end
