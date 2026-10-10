@@ -723,6 +723,59 @@ test("window helper manages lifecycle, keymaps, title, and help", function()
 	assert_false(valid_buf(buf), "owned scratch buffer should be wiped")
 end)
 
+test("picker help popup fits its content and closes with <esc>", function()
+	local chroma = setup_chroma()
+	local state = chroma.open({ value = "#336699" })
+	state.win:toggle_help()
+	local help = state.win.help_win
+	local width = vim.api.nvim_win_get_width(help)
+	local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(help), 0, -1, false)
+	for _, text in ipairs(lines) do
+		assert_true(vim.api.nvim_strwidth(text) <= width, "help line is cut: " .. text)
+	end
+	assert_true(table.concat(lines, "\n"):find("Right ×3 / Increase ×10", 1, true) ~= nil)
+	feed("<esc>")
+	assert_false(valid_win(help), "<esc> should close the help popup first")
+	assert_true(state:is_open(), "and keep the picker open")
+	state:cancel()
+end)
+
+test("picker renders its changing colors in a window highlight namespace", function()
+	local chroma = setup_chroma()
+	local hl = require("chroma.highlights")
+	local state = chroma.open({ value = "#336699", live_preview = false, insert_on_confirm = false })
+	assert_eq(hl.ns, vim.api.nvim_get_hl_ns({ winid = state.win.win }))
+	local global_calls, original = 0, vim.api.nvim_set_hl
+	vim.api.nvim_set_hl = function(ns, ...)
+		if ns == 0 then
+			global_calls = global_calls + 1
+		end
+		return original(ns, ...)
+	end
+	local ok, err = pcall(function()
+		state:adjust(1)
+		state:select_channel("a")
+	end)
+	vim.api.nvim_set_hl = original
+	assert_true(ok, err)
+	assert_eq(0, global_calls, "picker key presses must not change global highlight groups")
+	state:cancel()
+end)
+
+test("picker and backdrop follow an editor resize", function()
+	local chroma = setup_chroma()
+	local columns, lines = vim.o.columns, vim.o.lines
+	local state = chroma.open({ value = "#336699" })
+	vim.o.columns, vim.o.lines = columns + 40, lines + 10
+	vim.api.nvim_exec_autocmds("VimResized", {})
+	local backdrop = vim.api.nvim_win_get_config(state.win.backdrop_win)
+	local picker = vim.api.nvim_win_get_config(state.win.win)
+	assert_eq(vim.o.columns, backdrop.width, "the backdrop should cover the new width")
+	assert_eq(math.floor((vim.o.columns - picker.width) / 2), picker.col, "the picker should stay centered")
+	state:cancel()
+	vim.o.columns, vim.o.lines = columns, lines
+end)
+
 -- ── Palette manager ──────────────────────────────────────────────────────────
 
 test("palette manager opens with the built-in window helper", function()
@@ -835,6 +888,20 @@ test("open() with a value uses the format of the value in an open picker", funct
 	state:cancel()
 end)
 
+test("a user's ChromaEditorSwatch survives a session in a window with 'winhighlight'", function()
+	local chroma = setup_chroma()
+	vim.api.nvim_set_hl(0, "ChromaEditorSwatch", { fg = "#123456" })
+	edit_lines({ "bg = #336699;" }, "#336699")
+	vim.wo.winhighlight = "Normal:Normal"
+	local state = chroma.open_under_cursor()
+	state:set_color("#ff0000")
+	state:cancel()
+	vim.wo.winhighlight = ""
+	assert_eq({ fg = 0x123456 }, vim.api.nvim_get_hl(0, { name = "ChromaEditorSwatch" }))
+	vim.cmd("highlight clear ChromaEditorSwatch")
+	require("chroma.highlights").set_highlights()
+end)
+
 test("closing a picker from another window keeps focus there", function()
 	local chroma = setup_chroma()
 	local source_win = vim.api.nvim_get_current_win()
@@ -897,6 +964,32 @@ end)
 test(":ColorPickerCopy completes matching format names", function()
 	setup_chroma()
 	assert_eq({ "hsl", "hsla", "hsv" }, vim.fn.getcompletion("ColorPickerCopy hs", "cmdline"))
+end)
+
+test("highlight groups keep user overrides", function()
+	local highlights = require("chroma.highlights")
+	vim.api.nvim_set_hl(0, "ChromaBorder", { fg = "#ff0000" })
+	highlights.set_highlights()
+	assert_eq(0xff0000, vim.api.nvim_get_hl(0, { name = "ChromaBorder" }).fg)
+	vim.cmd("highlight clear ChromaBorder")
+	highlights.set_highlights()
+	assert_true(vim.api.nvim_get_hl(0, { name = "ChromaBorder" }).fg ~= nil, "a cleared group gets the default again")
+end)
+
+test("Chroma warns once when 'termguicolors' is off", function()
+	local loaded = package.loaded["chroma.highlights"]
+	package.loaded["chroma.highlights"] = nil
+	local fresh = require("chroma.highlights")
+	package.loaded["chroma.highlights"] = loaded
+	local termguicolors = vim.o.termguicolors
+	vim.o.termguicolors = false
+	local messages = capture_notify(function()
+		fresh.ensure()
+		fresh.ensure()
+	end)
+	vim.o.termguicolors = termguicolors
+	assert_eq(1, #messages)
+	assert_true(messages[1].msg:find("termguicolors", 1, true) ~= nil)
 end)
 
 -- ── Integration ──────────────────────────────────────────────────────────────
