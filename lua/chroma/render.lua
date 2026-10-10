@@ -265,7 +265,7 @@ local function build_model(state)
 		bg = geo.slider_background(),
 	}
 	for index, def in ipairs(color.channel_defs) do
-		local value = def.key == "h" and state.hue or color.channel_value(state.color, def.key)
+		local value = state:channel_value(def.key)
 		local selected = not state.field_active and index == state.channel_index
 		if def.key == "h" then
 			local marker = { { "  " }, { "  " }, { align("", 11) }, { "  " } }
