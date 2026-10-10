@@ -918,17 +918,6 @@ function M.format(c, fmt)
 	return M.to_hex(c, c.a < 1)
 end
 
----Return every supported representation for a color.
----@param c DotconfigColor
----@return table<string, string>
-function M.formatted(c)
-	local ret = {}
-	for _, fmt in ipairs(M.formats) do
-		ret[fmt] = M.format(c, fmt)
-	end
-	return ret
-end
-
 ---Find a channel definition by short key (`h`, `s`, `r`, etc.).
 ---@param key string
 ---@return table?
