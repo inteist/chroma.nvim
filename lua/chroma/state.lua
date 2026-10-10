@@ -12,7 +12,6 @@ local input = require("chroma.input")
 local util = require("chroma.util")
 
 local notify = util.notify
-local copy_to_clipboard = util.copy_to_clipboard
 
 local preview_ns = vim.api.nvim_create_namespace("chroma_preview")
 
@@ -602,7 +601,7 @@ end
 ---@param fmt? string
 function State:copy(fmt)
 	local text = self:current_text(fmt)
-	copy_to_clipboard(text)
+	util.copy_to_clipboard(text)
 	store.add_recent(self.color)
 	notify("Copied " .. text)
 end
@@ -613,7 +612,7 @@ function State:copy_all()
 	for _, fmt in ipairs(config.format_order) do
 		lines[#lines + 1] = color.format_labels[fmt] .. ": " .. color.format(self.color, fmt)
 	end
-	copy_to_clipboard(table.concat(lines, "\n"))
+	util.copy_to_clipboard(table.concat(lines, "\n"))
 	store.add_recent(self.color)
 	notify("Copied all color formats")
 end
