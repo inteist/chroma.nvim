@@ -327,7 +327,65 @@ local function render(state)
 	if cursor and win:win_valid() then
 		pcall(vim.api.nvim_win_set_cursor, win.win, { cursor.row + 1, cursor.col })
 	end
-	state.win:set_title("󰏘  Chroma", "center")
+end
+
+-- ── Keymaps ──────────────────────────────────────────────────────────────────
+
+---Picker keys that call a `ChromaState` method: lhs, method, arguments, description.
+---The order is the order of the help popup.
+local STATE_KEYS = {
+	{ "<cr>", "confirm", {}, "Apply" },
+	{ "q", "cancel", {}, "Cancel" },
+	{ "<esc>", "cancel", {}, "Cancel" },
+	{ "h", "adjust", { -1 }, "Left / Decrease" },
+	{ "<left>", "adjust", { -1 }, "Left / Decrease" },
+	{ "l", "adjust", { 1 }, "Right / Increase" },
+	{ "<right>", "adjust", { 1 }, "Right / Increase" },
+	{ "k", "adjust_vertical", { -1 }, "Up / Previous" },
+	{ "<up>", "adjust_vertical", { -1 }, "Up / Previous" },
+	{ "j", "adjust_vertical", { 1 }, "Down / Next" },
+	{ "<down>", "adjust_vertical", { 1 }, "Down / Next" },
+	{ "<s-left>", "adjust", { -1, true }, "Left ×3 / Decrease ×10" },
+	{ "-", "adjust", { -1, true }, "Left ×3 / Decrease ×10" },
+	{ "<s-right>", "adjust", { 1, true }, "Right ×3 / Increase ×10" },
+	{ "+", "adjust", { 1, true }, "Right ×3 / Increase ×10" },
+	{ "<s-up>", "adjust_vertical", { -1, true }, "Up ×3" },
+	{ "<s-down>", "adjust_vertical", { 1, true }, "Down ×3" },
+	{ "<tab>", "next_channel", { 1 }, "Next control" },
+	{ "<s-tab>", "next_channel", { -1 }, "Previous control" },
+	{ "c", "select_field", {}, "Color field" },
+	{ "H", "select_channel", { "h" }, "Hue" },
+	{ "S", "select_channel", { "s" }, "Saturation" },
+	{ "L", "select_channel", { "l" }, "Lightness" },
+	{ "R", "select_channel", { "r" }, "Red" },
+	{ "G", "select_channel", { "g" }, "Green" },
+	{ "B", "select_channel", { "b" }, "Blue" },
+	{ "A", "select_channel", { "a" }, "Alpha" },
+	{ "f", "cycle_format", { 1 }, "Next format" },
+	{ "F", "cycle_format", { -1 }, "Previous format" },
+	{ "i", "prompt_value", {}, "Input color" },
+	{ "a", "prompt_save_palette", {}, "Save to palette" },
+	{ "y", "copy", {}, "Copy" },
+	{ "Y", "copy_all", {}, "Copy all formats" },
+}
+
+---Build the picker key specs for `state`.
+---@param state ChromaState
+---@return ChromaWindowKey[]
+local function picker_keys(state)
+	-- Lazy-load palette module to avoid circular requires at file load time.
+	local palette = require("chroma.palette")
+	local specs = {}
+	for _, key in ipairs(STATE_KEYS) do
+		local method, args = key[2], key[3]
+		specs[#specs + 1] = { key[1], function() state[method](state, unpack(args)) end, desc = key[4] }
+	end
+	vim.list_extend(specs, {
+		{ "p", function() palette.open({ state = state }) end, desc = "Palettes" },
+		{ "r", function() palette.open({ state = state, recents_only = true }) end, desc = "Recents" },
+		{ "?", function(win) win:toggle_help() end, desc = "Help" },
+	})
+	return specs
 end
 
 -- ── Window creation ──────────────────────────────────────────────────────────
@@ -335,15 +393,11 @@ end
 ---Create and show the picker window for the given state.
 ---@param state ChromaState
 function M.show(state)
-	-- Lazy-load palette module to avoid circular requires at file load time.
-	local palette = require("chroma.palette")
 
 	state_mod.set_current(state)
 
 	-- Wire the render method into the state so `state:render()` works.
-	function state:render()
-		render(self)
-	end
+	function state:render() render(self) end
 
 	hl_mod.ensure()
 	local cfg = state_mod.get_config()
@@ -354,226 +408,10 @@ function M.show(state)
 		text = { "" },
 		ft = "chroma",
 		height = geo.PICKER_HEIGHT + math.max(0, format_rows - 10),
+		title = "󰏘  Chroma",
 		footer = picker_footer(),
-		keys = {
-			q = {
-				function()
-					state:cancel()
-				end,
-				desc = "Cancel",
-			},
-			["<esc>"] = {
-				function()
-					state:cancel()
-				end,
-				desc = "Cancel",
-			},
-			["<cr>"] = {
-				function()
-					state:confirm()
-				end,
-				desc = "Apply",
-			},
-			h = {
-				function()
-					state:adjust(-1)
-				end,
-				desc = "Left / Decrease",
-			},
-			l = {
-				function()
-					state:adjust(1)
-				end,
-				desc = "Right / Increase",
-			},
-			j = {
-				function()
-					state:adjust_vertical(1)
-				end,
-				desc = "Down / Next",
-			},
-			k = {
-				function()
-					state:adjust_vertical(-1)
-				end,
-				desc = "Up / Previous",
-			},
-			["<left>"] = {
-				function()
-					state:adjust(-1)
-				end,
-				desc = "Left / Decrease",
-			},
-			["<right>"] = {
-				function()
-					state:adjust(1)
-				end,
-				desc = "Right / Increase",
-			},
-			["<down>"] = {
-				function()
-					state:adjust_vertical(1)
-				end,
-				desc = "Down / Next",
-			},
-			["<up>"] = {
-				function()
-					state:adjust_vertical(-1)
-				end,
-				desc = "Up / Previous",
-			},
-			["<s-left>"] = {
-				function()
-					state:adjust(-1, true)
-				end,
-				desc = "Left ×3 / Decrease ×10",
-			},
-			["<s-right>"] = {
-				function()
-					state:adjust(1, true)
-				end,
-				desc = "Right ×3 / Increase ×10",
-			},
-			["<s-down>"] = {
-				function()
-					state:adjust_vertical(1, true)
-				end,
-				desc = "Down ×3",
-			},
-			["<s-up>"] = {
-				function()
-					state:adjust_vertical(-1, true)
-				end,
-				desc = "Up ×3",
-			},
-			["-"] = {
-				function()
-					state:adjust(-1, true)
-				end,
-				desc = "Decrease ×10",
-			},
-			["+"] = {
-				function()
-					state:adjust(1, true)
-				end,
-				desc = "Increase ×10",
-			},
-			["<tab>"] = {
-				function()
-					state:next_channel(1)
-				end,
-				desc = "Next Control",
-			},
-			["<s-tab>"] = {
-				function()
-					state:next_channel(-1)
-				end,
-				desc = "Previous Control",
-			},
-			c = {
-				function()
-					state:select_field()
-				end,
-				desc = "Color Field",
-			},
-			H = {
-				function()
-					state:select_channel("h")
-				end,
-				desc = "Hue",
-			},
-			S = {
-				function()
-					state:select_channel("s")
-				end,
-				desc = "Saturation",
-			},
-			L = {
-				function()
-					state:select_channel("l")
-				end,
-				desc = "Lightness",
-			},
-			R = {
-				function()
-					state:select_channel("r")
-				end,
-				desc = "Red",
-			},
-			G = {
-				function()
-					state:select_channel("g")
-				end,
-				desc = "Green",
-			},
-			B = {
-				function()
-					state:select_channel("b")
-				end,
-				desc = "Blue",
-			},
-			A = {
-				function()
-					state:select_channel("a")
-				end,
-				desc = "Alpha",
-			},
-			f = {
-				function()
-					state:cycle_format(1)
-				end,
-				desc = "Next Format",
-			},
-			F = {
-				function()
-					state:cycle_format(-1)
-				end,
-				desc = "Previous Format",
-			},
-			i = {
-				function()
-					state:prompt_value()
-				end,
-				desc = "Input Color",
-			},
-			a = {
-				function()
-					state:prompt_save_palette()
-				end,
-				desc = "Save Palette",
-			},
-			p = {
-				function()
-					palette.open({ state = state })
-				end,
-				desc = "Palettes",
-			},
-			r = {
-				function()
-					palette.open({ state = state, recents_only = true })
-				end,
-				desc = "Recents",
-			},
-			y = {
-				function()
-					state:copy()
-				end,
-				desc = "Copy",
-			},
-			Y = {
-				function()
-					state:copy_all()
-				end,
-				desc = "Copy All",
-			},
-			["?"] = {
-				function(win)
-					win:toggle_help({ col_width = 18, key_width = 12 })
-				end,
-				desc = "Help",
-			},
-		},
 		hl_ns = hl_mod.ns,
+		keys = picker_keys(state),
 		on_close = function()
 			if state_mod.current() == state and not state.closed then
 				state:cancel(false)
