@@ -1,20 +1,78 @@
 ---Highlight group management for the color picker.
 ---
----Owns the creation and re-application of all `Chroma*`
----highlight groups, including the per-cell/per-segment dynamic groups used
----by the slider and color field renderers.
+---Theme groups (`ChromaNormal`, `ChromaBorder`, ...) live in the global
+---namespace and are defined with `default = true`, so colorschemes and user
+---overrides win over them.
+---
+---The per-cell groups of the color field, the sliders and the swatches change
+---on almost every key press.  Changing a global group makes Neovim redraw every
+---window on the screen, so these groups live in `M.ns`, a namespace that only
+---Chroma windows use (`nvim_win_set_hl_ns`).  A cache skips groups whose spec
+---did not change.
 
 local color = require("chroma.color")
 local util = require("chroma.util")
 local geo = require("chroma.geometry")
 
-local set_hl = util.set_hl
-
 local M = {}
+
+---Highlight namespace attached to every Chroma window.
+M.ns = vim.api.nvim_create_namespace("chroma_ui")
+
+---A window namespace replaces 'winhighlight', so the namespace maps the
+---built-in groups that Chroma windows draw with.
+local WINDOW_GROUPS = {
+	Normal = "ChromaNormal",
+	NormalNC = "ChromaNormal",
+	NormalFloat = "ChromaNormal",
+	EndOfBuffer = "ChromaNormal",
+	FloatBorder = "ChromaBorder",
+	FloatTitle = "ChromaTitle",
+	FloatFooter = "ChromaFooter",
+	WinSeparator = "ChromaBorder",
+}
+
+---Pre-built names of the color field cell groups, indexed `[y][x]`.
+local FIELD_GROUPS = {}
+for y = 1, geo.COLOR_FIELD_HEIGHT do
+	FIELD_GROUPS[y] = {}
+	for x = 1, geo.COLOR_FIELD_WIDTH do
+		FIELD_GROUPS[y][x] = ("ChromaField%02d_%03d"):format(y, x)
+	end
+end
 
 local highlights_ready = false
 local termguicolors_warned = false
 
+---Spec signature per `ns:name` of the last definition.
+---@type table<string, string>
+local defined = {}
+
+---Hue that the color field groups were last defined for.
+---@type number?
+local field_hue
+
+---@param spec table
+---@return string
+local function signature(spec) return table.concat({ spec.fg or "", spec.bg or "", spec.bold and "b" or "" }, "|") end
+
+---Define `name` in `ns` unless it already has the same spec.
+---@param ns number
+---@param name string
+---@param spec table
+local function set_cached(ns, name, spec)
+	local key = ns .. ":" .. name
+	local sig = signature(spec)
+	if defined[key] == sig then
+		return
+	end
+	defined[key] = sig
+	pcall(vim.api.nvim_set_hl, ns, name, spec)
+end
+
+---@param value string|DotconfigColor
+---@return DotconfigColor?
+local function to_color(value) return type(value) == "table" and color.normalize(value) or color.parse(value) end
 
 -- ── Theme-derived highlight groups ───────────────────────────────────────────
 
@@ -24,6 +82,9 @@ local termguicolors_warned = false
 ---with `:hi clear` first, so the `default = true` definitions take effect
 ---again, while groups the user or the colorscheme defined are kept.
 function M.set_highlights()
+	defined = {}
+	field_hue = nil
+
 	local fg = util.theme_color("Normal", "fg", "#e5e5e5")
 	local bg = util.theme_color("NormalFloat", "bg", util.theme_color("Normal", "bg", "#161616"))
 	local muted = util.theme_color("Comment", "fg", "#0096f0")
@@ -49,6 +110,10 @@ function M.set_highlights()
 	theme("ChromaFooterKey", { fg = muted, bg = bg, bold = true })
 	theme("ChromaFooterDesc", { fg = "#666666", bg = bg })
 	theme("ChromaBackdrop", { bg = "#000000" })
+
+	for from, to in pairs(WINDOW_GROUPS) do
+		pcall(vim.api.nvim_set_hl, M.ns, from, { link = to })
+	end
 	highlights_ready = true
 end
 
@@ -66,77 +131,95 @@ end
 
 -- ── Per-color swatch highlights ──────────────────────────────────────────────
 
----Create or update a highlight group for a color swatch.
+---Highlight group for a palette row swatch (one group per color).
 ---@param value string|DotconfigColor
----@param text? boolean Use readable foreground text on the swatch background.
 ---@return string hl_group
-function M.swatch_hl(value, text)
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+function M.swatch_hl(value)
+	local parsed = to_color(value)
 	if not parsed then
 		return "ChromaMuted"
 	end
 	local hex = color.to_hex(parsed, false)
-	local group = "ChromaSwatch" .. hex:gsub("#", "") .. (text and "Text" or "")
-	set_hl(group, text and { fg = color.contrast(parsed), bg = hex, bold = true } or { fg = hex, bg = hex })
+	local group = "ChromaSwatch" .. hex:sub(2)
+	set_cached(M.ns, group, { fg = hex, bg = hex })
 	return group
 end
 
----Create a transient swatch highlight for live preview.
+---Highlight group for the picker's live preview swatch.
 ---@param value string|DotconfigColor
----@param text? boolean
+---@param text? boolean Use readable foreground text on the swatch background.
 ---@param name? string
 ---@return string hl_group
 function M.live_swatch_hl(value, text, name)
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+	local parsed = to_color(value)
 	if not parsed then
 		return "ChromaMuted"
 	end
 	local hex = color.to_hex(parsed, false)
 	local group = "ChromaLiveSwatch" .. (name or "Current") .. (text and "Text" or "")
-	set_hl(group, text and { fg = color.contrast(parsed), bg = hex, bold = true } or { fg = hex, bg = hex })
+	set_cached(M.ns, group, text and { fg = color.contrast(parsed), bg = hex, bold = true } or { fg = hex, bg = hex })
 	return group
 end
 
 -- ── Slider + field highlights ────────────────────────────────────────────────
 
----Create a highlight group for a single slider segment.
----@param def table Channel definition.
+---Highlight group for one segment of the hue bar.
 ---@param index number Segment index (1-based).
----@param ratio number 0..1 position.
----@param current DotconfigColor
+---@param hue number
 ---@return string hl_group
-function M.slider_hl(def, index, ratio, current)
-	local hex = geo.slider_color(def, ratio, current)
-	local group = ("ChromaSlider%s%02d"):format(def.key:upper(), index)
-	set_hl(group, { fg = hex })
+function M.hue_hl(index, hue)
+	local group = ("ChromaHue%03d"):format(index)
+	set_cached(M.ns, group, { fg = color.to_hex(color.from_hsl(hue, 100, 50, 1), false) })
 	return group
 end
 
----Create or update a bounded highlight group for a single color field cell.
+---Highlight group for a single slider segment.
+---@param def table Channel definition.
+---@param index number Segment index (1-based).
+---@param ratio number 0..1 position.
+---@param model ChromaSliderModel
+---@return string hl_group
+function M.slider_hl(def, index, ratio, model)
+	local group = ("ChromaSlider%s%02d"):format(def.key:upper(), index)
+	set_cached(M.ns, group, { fg = geo.slider_color(def, ratio, model) })
+	return group
+end
+
+---Define the color field cell groups for `hue`.
 ---
----The group name deliberately excludes hue/color.  Moving across the hue slider
----re-colors the same field grid, so including hue in the name allocates a new
----group for every hue × cell combination and eventually trips Neovim's E849
----highlight-group limit.
+---The group names deliberately exclude hue/color.  Moving across the hue
+---slider re-colors the same field grid, so including hue in the name would
+---allocate a new group for every hue × cell combination and eventually trip
+---Neovim's E849 highlight-group limit.
+---@param hue number
+function M.define_field(hue)
+	if field_hue == hue then
+		return
+	end
+	field_hue = hue
+	for y = 1, geo.COLOR_FIELD_HEIGHT do
+		for x = 1, geo.COLOR_FIELD_WIDTH do
+			local hex = color.to_hex(geo.color_field_color(hue, x, y, 1), false)
+			set_cached(M.ns, FIELD_GROUPS[y][x], { fg = hex, bg = hex })
+		end
+	end
+end
+
+---Group name of a color field cell.  Call `define_field()` first.
+---@param x number
+---@param y number
+---@return string hl_group
+function M.field_hl(x, y) return FIELD_GROUPS[y][x] end
+
+---Highlight group for the color field cursor cell.
 ---@param hue number
 ---@param x number
 ---@param y number
----@param active boolean Whether the cursor is on this cell.
----@param alpha? number
 ---@return string hl_group
-function M.color_field_hl(hue, x, y, active, alpha)
-	local field_color = geo.color_field_color(hue, x, y, alpha or 1)
-	local hex = color.to_hex(field_color, false)
-
-	if active then
-		local group = "ChromaFieldCursor"
-		set_hl(group, { fg = color.contrast(field_color), bg = hex, bold = true })
-		return group
-	end
-
-	local group = ("ChromaField%02d_%03d"):format(y, x)
-	set_hl(group, { fg = hex, bg = hex })
-	return group
+function M.field_cursor_hl(hue, x, y)
+	local cell = geo.color_field_color(hue, x, y, 1)
+	set_cached(M.ns, "ChromaFieldCursor", { fg = color.contrast(cell), bg = color.to_hex(cell, false), bold = true })
+	return "ChromaFieldCursor"
 end
 
 return M
