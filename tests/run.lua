@@ -876,6 +876,164 @@ test("palette buffer supports saving label edits via BufWriteCmd in nested layou
 	pcall(vim.api.nvim_win_close, outer.win, true)
 end)
 
+test("palette reports changes that cannot be saved", function()
+	setup_chroma()
+	local store = require("chroma.store")
+	local path = vim.fn.tempname()
+	vim.fn.writefile({ "{ broken json" }, path)
+	capture_notify(function() store.setup({ path = path }) end)
+	local palette = require("chroma.palette").open()
+	vim.api.nvim_buf_set_lines(palette.right.buf, 2, 3, false, { " renamed" })
+	local messages = capture_notify(function()
+		vim.api.nvim_buf_call(palette.right.buf, function() vim.cmd("write") end)
+		feed("dd")
+	end)
+	palette:close()
+	store.setup({ path = vim.fn.tempname() })
+	assert_eq({ "{ broken json" }, vim.fn.readfile(path))
+	assert_eq(2, #messages)
+	for _, message in ipairs(messages) do
+		assert_true(message.msg:find("for this session only", 1, true) ~= nil, "unexpected message: " .. message.msg)
+		assert_eq(vim.log.levels.WARN, message.level)
+	end
+	assert_eq(
+		"Changed 1 palette labels for this session only. Chroma could not write the palette file.",
+		messages[1].msg,
+		"an unsaved change must not be reported as saved"
+	)
+end)
+
+test("closing the palette window with unsaved label edits warns", function()
+	setup_chroma()
+	local store = require("chroma.store")
+	store.add_to_palette("Test", "#ff00ff", "Pink")
+	local palette = require("chroma.palette").open()
+	vim.api.nvim_buf_set_lines(palette.right.buf, 2, 3, false, { " edited" })
+	-- `:q` in the color pane succeeds: that pane has no unsaved changes.
+	local messages = capture_notify(function() vim.cmd("quit") end)
+	assert_false(palette:valid(), ":q in the color pane closes the palette")
+	assert_eq(1, #messages)
+	assert_eq("Unsaved label edits discarded", messages[1].msg)
+	assert_eq(vim.log.levels.WARN, messages[1].level)
+end)
+
+test("palette container cannot take focus", function()
+	setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local palette = require("chroma.palette").open()
+	assert_false(vim.api.nvim_win_get_config(palette.win.win).focusable)
+	feed("<c-w>w")
+	assert_true(vim.api.nvim_get_current_win() ~= palette.win.win, "<C-w>w must skip the empty container")
+	palette:close()
+end)
+
+test("palette help lists the palette keys above the panes", function()
+	setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local palette = require("chroma.palette").open()
+	feed("?")
+	local help_win = palette.win.help_win
+	assert_true(valid_win(help_win), "? should open the help popup")
+	local text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(help_win), 0, -1, false), "\n")
+	assert_true(text:find("Use color", 1, true) ~= nil, "help should list the color pane keys")
+	assert_true(text:find(":w", 1, true) ~= nil, "help should list the label pane keys")
+	local help_z = vim.api.nvim_win_get_config(help_win).zindex
+	assert_true(help_z > vim.api.nvim_win_get_config(palette.left.win).zindex, "help must be drawn above the panes")
+	palette:close()
+end)
+
+test("palette panes stay on the same color row", function()
+	setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local palette = require("chroma.palette").open()
+	local function rows()
+		return { vim.api.nvim_win_get_cursor(palette.left.win)[1], vim.api.nvim_win_get_cursor(palette.right.win)[1] }
+	end
+	feed("jj")
+	vim.api.nvim_exec_autocmds("CursorMoved", { buffer = palette.left.buf })
+	assert_eq({ 5, 5 }, rows(), "the label pane follows the color pane")
+	feed("gg")
+	vim.api.nvim_exec_autocmds("CursorMoved", { buffer = palette.left.buf })
+	assert_eq({ 3, 3 }, rows(), "neither pane may stay on the header rows")
+	feed("<tab>G")
+	vim.api.nvim_exec_autocmds("CursorMoved", { buffer = palette.right.buf })
+	local last = vim.api.nvim_buf_line_count(palette.left.buf)
+	assert_eq({ last, last }, rows(), "the color pane follows the label pane")
+	palette:close()
+end)
+
+test("palette does not move the user's bound windows", function()
+	setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local numbers = vim.tbl_map(tostring, vim.fn.range(1, 200))
+	edit_lines(numbers)
+	vim.cmd("diffthis")
+	vim.cmd("vnew")
+	vim.api.nvim_buf_set_lines(0, 0, -1, false, numbers)
+	vim.cmd("diffthis")
+	local diff_win = vim.api.nvim_get_current_win()
+	vim.api.nvim_win_set_cursor(diff_win, { 80, 0 })
+	local palette = require("chroma.palette").open()
+	feed("jj")
+	vim.api.nvim_exec_autocmds("CursorMoved", { buffer = palette.left.buf })
+	assert_eq(80, vim.api.nvim_win_get_cursor(diff_win)[1], "moving in the palette must not move a diff window")
+	palette:close()
+	vim.cmd("diffoff!")
+end)
+
+test("palette keeps unsaved label edits", function()
+	setup_chroma()
+	local store = require("chroma.store")
+	store.add_recent("#cccccc")
+	store.add_recent("#aaaaaa")
+	local palette = require("chroma.palette").open({ recents_only = true })
+	vim.api.nvim_buf_set_lines(palette.right.buf, 2, 3, false, { " edited" })
+	feed("y")
+	assert_eq(" edited", vim.api.nvim_buf_get_lines(palette.right.buf, 2, 3, false)[1], "y must not drop the edit")
+	feed("dd")
+	assert_eq(2, #store.load().recents, "dd must wait until the label edits are saved")
+	for _, keys in ipairs({ "q", "<esc>", "<cr>", "<tab>q", "<esc>" }) do
+		feed(keys)
+		assert_true(palette:valid(), keys .. " must not close the palette with unsaved label edits")
+	end
+	vim.api.nvim_buf_call(palette.right.buf, function() vim.cmd("write") end)
+	feed("q")
+	assert_false(palette:valid(), "q closes the palette after :w")
+	assert_eq("edited", store.load().recents[1].label)
+end)
+
+test("O on the first label row stays out of the header", function()
+	setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local palette = require("chroma.palette").open()
+	feed("<tab>O")
+	assert_eq("", vim.api.nvim_buf_get_lines(palette.right.buf, 1, 2, false)[1], "the spacer row stays empty")
+	assert_eq("n", vim.api.nvim_get_mode().mode, "O does nothing on the first label row")
+	feed("jOx")
+	assert_eq(" Editor backgroundx", vim.api.nvim_buf_get_lines(palette.right.buf, 2, 3, false)[1])
+	vim.cmd("stopinsert")
+	palette:close()
+end)
+
+test("a palette opened by command loads its color into the open picker", function()
+	local chroma = setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local state = chroma.open({ value = "#336699" })
+	state:set_format("rgb")
+	local palette = chroma.palettes()
+	for _ = 1, #palette.items do
+		if palette:current_item().hex == "#ff00ff" then
+			break
+		end
+		feed("j")
+	end
+	feed("<cr>")
+	assert_eq("#ff00ff", require("chroma.color").to_hex(state.color))
+	assert_eq("rgb", state.format, "a palette color keeps the format of the picker")
+	assert_eq(state.win.win, vim.api.nvim_get_current_win())
+	state:cancel()
+end)
+
 test("open() with a value uses the format of the value in an open picker", function()
 	local chroma = setup_chroma()
 	local state = chroma.open({ value = "#336699" })
@@ -900,6 +1058,76 @@ test("a user's ChromaEditorSwatch survives a session in a window with 'winhighli
 	assert_eq({ fg = 0x123456 }, vim.api.nvim_get_hl(0, { name = "ChromaEditorSwatch" }))
 	vim.cmd("highlight clear ChromaEditorSwatch")
 	require("chroma.highlights").set_highlights()
+end)
+
+test("palette label pane stays visible in a narrow editor", function()
+	setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local columns = vim.o.columns
+	vim.o.columns = 44
+	local palette = require("chroma.palette").open()
+	local outer_width = vim.api.nvim_win_get_width(palette.win.win)
+	local right = vim.api.nvim_win_get_config(palette.right.win)
+	local right_width = vim.api.nvim_win_get_width(palette.right.win)
+	palette:close()
+	vim.o.columns = columns
+	assert_true(right_width >= 12, "the label pane should keep a usable width, got " .. right_width)
+	assert_true(right.col + right_width <= outer_width, "the label pane must stay inside the container")
+end)
+
+test("palette copy keeps the copied color under the cursor", function()
+	setup_chroma()
+	local util = require("chroma.util")
+	local copied
+	local original_copy = util.copy_to_clipboard
+	util.copy_to_clipboard = function(value) copied = value end
+	local store = require("chroma.store")
+	store.add_recent("#cccccc")
+	store.add_recent("#bbbbbb")
+	store.add_recent("#aaaaaa")
+	local palette = require("chroma.palette").open({ recents_only = true })
+	local ok, err = pcall(function()
+		vim.api.nvim_win_set_cursor(palette.left.win, { 5, 0 }) -- #cccccc
+		feed("y")
+		assert_eq("#cccccc", copied)
+		assert_eq("#cccccc", palette.items[1].hex, "the copied color moves to the top")
+		assert_eq("#cccccc", palette:current_item().hex, "the cursor should stay on the copied color")
+		feed("dd")
+		local hexes = vim.tbl_map(function(entry) return entry.hex end, store.load().recents)
+		assert_eq({ "#aaaaaa", "#bbbbbb" }, hexes, "dd must delete the color under the cursor")
+	end)
+	util.copy_to_clipboard = original_copy
+	palette:close()
+	assert_true(ok, err)
+end)
+
+test("focus returns to the right window after the palette closes", function()
+	local chroma = setup_chroma()
+	require("chroma.store").add_to_palette("Test", "#ff00ff", "Pink")
+	local splitright = vim.o.splitright
+	vim.o.splitright = true
+	vim.cmd("vnew")
+	vim.o.splitright = splitright
+	local work_win, work_buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
+	assert_true(work_win ~= vim.fn.win_getid(1), "the work window must not be the first window")
+
+	local state = chroma.open({ value = "#336699" })
+	feed("p")
+	assert_eq("chroma_palette", vim.bo.filetype)
+	feed("q")
+	assert_eq(state.win.win, vim.api.nvim_get_current_win(), "closing the palette should focus the picker")
+	feed("q")
+	assert_eq(work_win, vim.api.nvim_get_current_win(), "closing the picker should focus the work window")
+
+	chroma.palettes()
+	feed("q")
+	assert_eq(work_win, vim.api.nvim_get_current_win(), "closing the palette should focus the work window")
+
+	chroma.palettes()
+	feed("<cr>")
+	local picker = chroma.current()
+	assert_eq(work_buf, picker.source_buf, "a picker opened from the palette must use the work buffer")
+	picker:cancel()
 end)
 
 test("closing a picker from another window keeps focus there", function()
