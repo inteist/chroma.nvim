@@ -4,18 +4,24 @@
 CONTENTS                                                        *chroma-contents*
 
   Setup ....................................................... |chroma-setup|
+  Configuration ............................................... |chroma-config|
   Commands .................................................... |chroma-commands|
   Lua API ..................................................... |chroma-api|
+  Picker keys ................................................. |chroma-keys|
+  Palette keys ................................................ |chroma-palette-keys|
+  Highlight groups ............................................ |chroma-highlights|
 
 ===============================================================================
 SETUP                                                              *chroma-setup*
 
 Chroma requires Neovim 0.10 or newer and has no runtime plugin dependencies.
+Enable 'termguicolors': the swatches, sliders and color field use GUI colors,
+and Chroma warns once when the option is off.
 
 With lazy.nvim: >lua
 
   {
-    "max/chroma.nvim",
+    "inteist/chroma.nvim",
     opts = {
       store = { max_recents = 40 },
     },
@@ -32,21 +38,56 @@ For local development: >lua
 <
 
 ===============================================================================
+CONFIGURATION                                                     *chroma-config*
+
+Pass options to `require("chroma").setup()` (lazy.nvim passes `opts`). The
+defaults: >lua
+
+  require("chroma").setup({
+    default_color = "#7cd5ff",  -- seed when nothing else is available
+    default_format = "hex",     -- output format for a new color
+    insert_on_confirm = true,   -- insert the color at the cursor on <CR>
+    live_preview = true,        -- update the target text while you edit
+    format_order = { "hex", "hexa", "rgb0x", "argb0x", "rgb", "rgba",
+                     "argb", "hsl", "hsla", "hsv" },
+    store = {
+      path = vim.fn.stdpath("state") .. "/chroma.nvim/palettes.json",
+      max_recents = 32,
+    },
+  })
+<
+
+The live preview writes to the target only after the first change, and
+cancelling restores the original text. When the picker was the only change,
+the buffer is marked unmodified again.
+
+When the palette file cannot be read or parsed, Chroma shows an error, copies
+the file to `palettes.json.bak`, and does not save colors in that session.
+
+===============================================================================
 COMMANDS                                                        *chroma-commands*
 
                                                         *:ColorPicker*
 :ColorPicker [color]
     Open Chroma, optionally seeded with a color value. Supported values include
-    #rrggbb, #rrggbbaa, 0xrrggbb, 0xaarrggbb, rgb(), rgba(), argb(),
+    #rgb, #rrggbb, #rrggbbaa, 0xrrggbb, 0xaarrggbb, rgb(), rgba(), argb(),
     prefixed RGB tuples such as Color(255, 255, 255), parenthesized RGBA
     tuples such as (255, 255, 255, 0.8) and Color(217, 217, 217, 1), and
     parenthesized ARGB tuples such as (0.3, 255, 255, 255) and
     make_color(0, 217, 217, 217) regardless of prefix, hsl(), hsla(),
-    hsv(), and common CSS color names.
+    hsv(), and common CSS color names. A typed hex value may leave out the
+    `#` (`:ColorPicker 7cd5ff`). When a picker is already open, it gets focus
+    instead, and [color] is loaded into it in the format of [color].
 
                                                         *:ColorPickerCursor*
 :ColorPickerCursor
-    Open Chroma for the color under cursor or visual selection.
+    Open Chroma for the color under cursor or visual selection. Only whole
+    tokens are colors: `#feed-list`, `&#039;` or `is_red` are not, and
+    tuples with 0-1 channels such as `Color(1, 1, 1, 0.5)` are not either.
+    For a wrapper call or a bare tuple, only the arguments are replaced. A
+    wrapper call keeps its format family (rgb/rgba, or argb), and a bare
+    tuple keeps its format. If the target text is deleted while the picker is
+    open, nothing is written.
 
                                                         *:ColorPickerInput*
 :ColorPickerInput
@@ -64,7 +105,7 @@ COMMANDS                                                        *chroma-commands
 :ColorPickerCopy [format]
     Copy the color under cursor or visual selection, optionally converted to a
     format. Built-in formats: hex, hexa, rgb0x, argb0x, rgb, rgba, argb,
-    hsl, hsla, hsv.
+    hsl, hsla, hsv. Format names complete with <Tab>.
 
 ===============================================================================
 LUA API                                                            *chroma-api*
@@ -78,6 +119,81 @@ LUA API                                                            *chroma-api*
   chroma.open_under_cursor({ selection = false })
   chroma.copy_under_cursor({ format = "hex" })
   chroma.palettes()
+  chroma.palettes({ recents_only = true })
+  chroma.input()
+  chroma.current()   -- the open picker state, or nil
 <
+
+`chroma.color.parse()` requires the `#` or `0x` prefix, because it also
+detects colors in buffers. `chroma.color.parse_input()` also accepts hex
+digits without `#`; Chroma uses it for typed values, for string colors given
+to `set_color()`, and for the store API.
+
+===============================================================================
+PICKER KEYS                                                        *chroma-keys*
+
+`?` shows all keys in a popup. While the popup is open, `q` and <Esc> close
+the popup only.
+
+  h j k l, arrows       Move in the color field / adjust the slider
+  <S-Left> <S-Right>    Move 3 cells / adjust the slider by 10
+  - +                   Same as <S-Left> <S-Right>
+  <S-Up> <S-Down>       Move 3 rows in the color field
+  <Tab> <S-Tab>         Next / previous control
+  c                     Focus the color field
+  H S L R G B A         Focus the Hue, Saturation, Lightness, Red, Green,
+                        Blue or Alpha slider
+  f F                   Next / previous output format
+  i                     Type a color value
+  a                     Save the color to a palette
+  p r                   Open the palette manager / the recent colors
+  y Y                   Copy the color / copy all formats
+  <CR>                  Apply the color and close
+  q <Esc>               Cancel and restore the original text
+  ?                     Show all keys
+
+===============================================================================
+PALETTE KEYS                                               *chroma-palette-keys*
+
+The palette manager shows colors (left pane, read-only) and labels (right
+pane, editable). Closing it puts focus back on the window that opened it.
+While label edits are unsaved, `q`, <Esc>, <CR>, `dd` and `p` refuse to run:
+save the edits with `:w`, or discard them with `:q!`. A window close that
+Chroma cannot stop, such as `:q` in the color pane, discards the edits and
+shows a warning.
+
+  <Tab>                 Switch pane
+  <CR>                  Use the color in the picker
+  y                     Copy the hex value (color pane)
+  dd D                  Delete the color (color pane)
+  p m                   Move the color to another palette (color pane)
+  i a A r e             Edit the label (color pane)
+  o O, <CR> in Insert   Edit the next / previous label (label pane)
+  dd                    Clear the label (label pane)
+  :w                    Save the edited labels (label pane)
+  q <Esc>               Close
+  ?                     Show all keys
+
+===============================================================================
+HIGHLIGHT GROUPS                                             *chroma-highlights*
+
+Chroma derives these groups from the colorscheme and defines them with
+`default = true`, so your own definitions win. Define them in your config or
+in a |ColorScheme| autocmd.
+
+  ChromaNormal          Panel text and background
+  ChromaBorder          Border and column dividers
+  ChromaTitle           Titles and palette names
+  ChromaSelectorTitle   Format and channel labels, column headers
+  ChromaAccent          Focus markers and selected values
+  ChromaActive          Focused labels
+  ChromaValue           Formatted values and channel numbers
+  ChromaMuted           Hints, unavailable formats, labels
+  ChromaBarEmpty        Empty part of a slider
+  ChromaFooter          Footer frame
+  ChromaFooterKey       Keys in the footer and channel shortcuts
+  ChromaFooterDesc      Key descriptions in the footer
+  ChromaBackdrop        Backdrop behind the picker
+  ChromaEditorSwatch    Swatch after the target in other windows of the buffer
 
  vim:tw=78:ts=8:noet:ft=help:norl:
