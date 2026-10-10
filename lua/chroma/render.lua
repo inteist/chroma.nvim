@@ -174,6 +174,16 @@ end
 
 -- ── Main render ──────────────────────────────────────────────────────────────
 
+---Describe what confirm does with the color.
+---@param state ChromaState
+---@return string
+local function mode_label(state)
+	if state.target then
+		return state.live_preview and "live replacement" or "replace on confirm"
+	end
+	return state.insert_on_confirm and "insert on confirm" or "no target"
+end
+
 ---Build the complete buffer model for the picker window.
 ---@param state ChromaState
 ---@return string[] lines
@@ -185,14 +195,13 @@ local function build_model(state)
 	local hls = {}
 	local swatch = hl_mod.live_swatch_hl(state.color, false, "Current")
 	local text_swatch = hl_mod.live_swatch_hl(state.color, true, "CurrentText")
-	local target_label = state.target and "live replacement" or "insert on confirm"
 	local preview = { { string.rep("█", geo.PREVIEW_WIDTH), swatch } }
 	local hex_preview = { { " " .. color.to_hex(state.color, state.color.a < 1) .. " ", text_swatch } }
 	local format_lines = {
 		{
 			{ "  " },
 			{ "Chroma", "ChromaTitle" },
-			{ "  •  " .. target_label, "ChromaMuted" },
+			{ "  •  " .. mode_label(state), "ChromaMuted" },
 		},
 		{ { "  Formats", "ChromaTitle" } },
 	}
