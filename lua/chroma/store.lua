@@ -281,12 +281,17 @@ function M.save()
 	return write_json(config.path, M.load())
 end
 
+---Parse a color given to the store API.  Strings may leave out the `#`.
+---@param value string|DotconfigColor
+---@return DotconfigColor?
+local function to_color(value) return type(value) == "table" and color.normalize(value) or color.parse_input(value) end
+
 ---Remember a color at the top of the recent list.
 ---@param value string|DotconfigColor
 ---@param label? string
 ---@return table? entry
 function M.add_recent(value, label)
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+	local parsed = to_color(value)
 	if not parsed then
 		return nil
 	end
@@ -328,7 +333,7 @@ function M.add_to_palette(palette_name, value, label)
 		palette_name = "Custom"
 	end
 
-	local parsed = type(value) == "table" and color.normalize(value) or color.parse(value)
+	local parsed = to_color(value)
 	if not parsed then
 		return nil
 	end
