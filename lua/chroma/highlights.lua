@@ -49,8 +49,15 @@ end
 local highlights_ready = false
 local termguicolors_warned = false
 
----Spec signature per `ns:name` of the last definition.
----@type table<string, string>
+---@class ChromaCachedHl
+---@field ns number
+---@field name string
+---@field spec table The last spec given to `nvim_set_hl`.
+---@field sig string `signature(spec)`.
+
+---Last definition per `ns:name`.  The spec is kept so a rebuild of Neovim's
+---attribute table can define the group again.
+---@type table<string, ChromaCachedHl>
 local defined = {}
 
 ---Hue that the color field groups were last defined for.
@@ -68,10 +75,11 @@ local function signature(spec) return table.concat({ spec.fg or "", spec.bg or "
 local function set_cached(ns, name, spec)
 	local key = ns .. ":" .. name
 	local sig = signature(spec)
-	if defined[key] == sig then
+	local cached = defined[key]
+	if cached and cached.sig == sig then
 		return
 	end
-	defined[key] = sig
+	defined[key] = { ns = ns, name = name, spec = spec, sig = sig }
 	pcall(vim.api.nvim_set_hl, ns, name, spec)
 end
 
