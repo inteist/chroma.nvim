@@ -42,6 +42,17 @@ code.
    A window namespace replaces `'winhighlight'`, so the namespace also links
    `Normal`, `FloatBorder`, `FloatTitle`, and so on to the `Chroma*` groups.
 
+   Namespace groups have one weak point. Neovim keeps all highlight attributes
+   in one table of 65535 entries, and each hue step adds new entries. When the
+   table is full, Neovim clears it and computes the global groups again, but
+   namespace groups keep their old attribute ids. The picker then shows
+   `Normal` or random colors, and the spec cache keeps unchanged groups (the
+   hue bar, the RGB sliders) wrong. A sentinel group in `highlights.ns`
+   detects the rebuild at the end of each redraw. The repair then fills the
+   table to force one more rebuild, because only a rebuild clears the cache of
+   combined attributes that Neovim made with the stale ids. After that, it
+   defines every cached group again.
+
 4. **A separate namespace for the source window.** The swatch after the target
    changes on every color change. While the picker is open, the source window
    uses `highlights.editor_ns`, which only holds that swatch group, so a color
