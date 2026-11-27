@@ -9,6 +9,17 @@
 ---window on the screen, so these groups live in `M.ns`, a namespace that only
 ---Chroma windows use (`nvim_win_set_hl_ns`).  A cache skips groups whose spec
 ---did not change.
+---
+---Neovim keeps every distinct highlight attribute in one table.  When the table
+---is full (65535 entries), or when a UI first asks for `ext_hlstate`, Neovim
+---clears the table and computes the global groups again.  Groups in a
+---namespace keep their old attribute ids, which then point to no entry (the
+---cell shows `Normal`) or to an unrelated entry (the cell shows a random
+---color).  Each hue step adds entries for the color field and the sliders, so
+---a walk across the hue bar fills the table.  A sentinel group detects the
+---rebuild.  Chroma then makes Neovim rebuild the table once more, which clears
+---the stale combined attributes, and defines the cached groups again (see
+---"Attribute table rebuilds" below).
 
 local color = require("chroma.color")
 local util = require("chroma.util")
@@ -83,6 +94,89 @@ local function set_cached(ns, name, spec)
 	pcall(vim.api.nvim_set_hl, ns, name, spec)
 end
 
+-- ── Attribute table rebuilds ─────────────────────────────────────────────────
+
+---Group that only detects a rebuild of Neovim's attribute table.  Nothing else
+---uses its colors, so after a rebuild its stale attribute id cannot read back
+---as this spec.
+local SENTINEL = "ChromaAttrSentinel"
+local SENTINEL_SPEC = { fg = 0x010203, bg = 0x030201 }
+
+---Namespace of the decoration provider that checks the sentinel, and of the
+---group that `force_rebuild()` fills the table with.  It is not `M.ns`,
+---because a new provider on a namespace invalidates the groups in it.
+local watch_ns = vim.api.nvim_create_namespace("chroma_attr_watch")
+local FILLER = "ChromaAttrFiller"
+
+---Neovim rebuilds the table when it grows past this size (`MAX_TYPENR`).
+local MAX_ATTR_ENTRIES = 65535
+
+local watching = false
+local repair_scheduled = false
+
+---@return boolean rebuilt `true` when the sentinel lost its colors.
+local function attr_table_rebuilt()
+	local ok, attrs = pcall(vim.api.nvim_get_hl, M.ns, { name = SENTINEL })
+	return not ok or attrs.fg ~= SENTINEL_SPEC.fg or attrs.bg ~= SENTINEL_SPEC.bg
+end
+
+local function define_sentinel() pcall(vim.api.nvim_set_hl, M.ns, SENTINEL, SENTINEL_SPEC) end
+
+---Fill the attribute table with new entries until Neovim rebuilds it.
+---
+---Between a rebuild and the repair, Neovim draws Chroma cells with stale ids.
+---`hl_combine_attr` caches the mix of each cell id with the window background
+---by id.  For an id past the end of the table, the cached mix holds only the
+---background, and a group that later gets that id shows the background.  Only
+---a rebuild clears that cache, so the repair forces one before it defines the
+---groups again.  This takes about 20 ms.  The rebuild also marks every window
+---for a full redraw.
+local function force_rebuild()
+	define_sentinel()
+	-- Some `{ fg = n }` entries can exist already (left from an earlier fill,
+	-- or a very dark slider color), and they do not grow the table.
+	for n = 1, MAX_ATTR_ENTRIES + 1024 do
+		vim.api.nvim_set_hl(watch_ns, FILLER, { fg = n })
+		if n % 256 == 0 and attr_table_rebuilt() then
+			return
+		end
+	end
+end
+
+---Force a clean rebuild, then define the sentinel and every cached group again.
+local function repair()
+	repair_scheduled = false
+	if next(defined) ~= nil then
+		force_rebuild()
+	end
+	define_sentinel()
+	for _, cached in pairs(defined) do
+		pcall(vim.api.nvim_set_hl, cached.ns, cached.name, cached.spec)
+	end
+end
+
+---Decoration provider `on_end` callback: it runs at the end of every redraw,
+---so it also sees a rebuild that the redraw itself caused.  Highlights must
+---not change during a redraw, so the repair runs scheduled.
+local function check_after_redraw()
+	if repair_scheduled or not attr_table_rebuilt() then
+		return
+	end
+	repair_scheduled = true
+	vim.schedule(repair)
+end
+
+---Define the sentinel and start the redraw check.  It runs once: the sentinel
+---lives in `M.ns`, which `:hi clear` does not touch.
+local function watch_attr_table()
+	if watching then
+		return
+	end
+	watching = true
+	define_sentinel()
+	vim.api.nvim_set_decoration_provider(watch_ns, { on_end = check_after_redraw })
+end
+
 ---@param value string|DotconfigColor
 ---@return DotconfigColor?
 local function to_color(value) return type(value) == "table" and color.normalize(value) or color.parse(value) end
@@ -129,6 +223,7 @@ function M.set_highlights()
 	for from, to in pairs(WINDOW_GROUPS) do
 		pcall(vim.api.nvim_set_hl, M.ns, from, { link = to })
 	end
+	watch_attr_table()
 	highlights_ready = true
 end
 
