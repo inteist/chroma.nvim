@@ -889,6 +889,77 @@ test("picker renders its changing colors in a window highlight namespace", funct
 	state:cancel()
 end)
 
+test("picker cells keep their colors after Neovim rebuilds its attribute table", function()
+	local ui = embedded_ui(140, 50)
+	local ok, err = pcall(function()
+		ui.lua([[
+			vim.o.termguicolors = true
+			-- Keep the last spec of every group, to compare drawn colors with it.
+			_G.intended = {}
+			local set_hl = vim.api.nvim_set_hl
+			vim.api.nvim_set_hl = function(ns, name, spec)
+				intended[ns .. ":" .. name] = spec
+				return set_hl(ns, name, spec)
+			end
+			local chroma = require("chroma")
+			chroma.setup({ store = { path = vim.fn.tempname() } })
+			_G.state = chroma.open({ value = "#336699", live_preview = false, insert_on_confirm = false })
+		]])
+		ui.settle()
+
+		-- A long walk across the hue bar fills the table.  Filling it with
+		-- other colors is faster and rebuilds it in the same way.
+		local filled = ui.lua([[
+			local ns = vim.api.nvim_create_namespace("test_fill")
+			vim.api.nvim_set_hl(ns, "TestProbe", { fg = 0x0a0b0c, bg = 0x0c0b0a })
+			for n = 1, 70000 do
+				vim.api.nvim_set_hl(ns, "TestFill", { fg = n })
+				if vim.api.nvim_get_hl(ns, { name = "TestProbe" }).bg ~= 0x0c0b0a then
+					return n
+				end
+			end
+		]])
+		assert_true(filled ~= vim.NIL, "the fill should make Neovim rebuild the attribute table")
+		-- Neovim redraws the picker with the stale ids first; Chroma then repairs.
+		ui.settle()
+
+		-- Screen position and spec color of the first cell of every color extmark.
+		local cells = ui.lua([[
+			local hl = require("chroma.highlights")
+			local buf = state.win.buf
+			-- For a float with a border, this is the corner of the border.
+			local corner = vim.fn.win_screenpos(state.win.win)
+			local cells = {}
+			local marks = vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true })
+			for _, mark in ipairs(marks) do
+				local row, col, name = mark[2], mark[3], mark[4].hl_group
+				local spec = intended[hl.ns .. ":" .. tostring(name)]
+				if spec and type(spec.fg) == "string" then
+					local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1]
+					local screen_col = corner[2] + vim.fn.strdisplaywidth(line:sub(1, col))
+					cells[#cells + 1] = { corner[1] + row, screen_col, tonumber(spec.fg:sub(2), 16), name }
+				end
+			end
+			return cells
+		]])
+		assert_true(#cells > 900, "the picker should show its color cells")
+		local wrong = {}
+		for _, cell in ipairs(cells) do
+			if ui.fg(cell[1], cell[2]) ~= cell[3] then
+				wrong[#wrong + 1] = cell[4]
+			end
+		end
+		assert_eq(
+			0,
+			#wrong,
+			"cells that do not show the color of their group, for example: "
+				.. table.concat(vim.list_slice(wrong, 1, 5), ", ")
+		)
+	end)
+	ui.close()
+	assert_true(ok, err)
+end)
+
 test("picker and backdrop follow an editor resize", function()
 	local chroma = setup_chroma()
 	local columns, lines = vim.o.columns, vim.o.lines
