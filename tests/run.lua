@@ -98,6 +98,133 @@ local function find_float(ft)
 	return nil
 end
 
+---Start a child Neovim and attach to it as a UI the way the TUI does: RGB
+---colors and `ext_linegrid`, without `ext_hlstate` and without multigrid, so
+---floats are drawn into the one screen grid.  The helper keeps the highlight
+---id of every screen cell from the redraw events, so a test can read the color
+---that a cell really shows.  (`nvim__inspect_cell` turns on `ext_hlstate`,
+---which changes how Neovim stores highlight attributes.)
+---@param width number
+---@param height number
+---@return { lua: fun(code: string, ...): any, settle: fun(), fg: fun(row: number, col: number): number?, close: fun() }
+local function embedded_ui(width, height)
+	local chunks, responses = {}, {}
+	local grid, attrs, default_fg = {}, { [0] = {} }, nil
+	local decode = vim.mpack.Unpacker()
+	local proc = vim.system({ vim.v.progpath, "--embed", "-u", "tests/minimal_init.lua", "-i", "NONE", "-n" }, {
+		stdin = true,
+		stdout = function(_, data) chunks[#chunks + 1] = data end,
+	})
+
+	-- Redraw events that change which highlight id a cell has.
+	local handlers = {
+		grid_resize = function(_, w, h)
+			grid = {}
+			for row = 0, h - 1 do
+				grid[row] = {}
+				for col = 0, w - 1 do
+					grid[row][col] = 0
+				end
+			end
+		end,
+		grid_clear = function()
+			for _, cells in pairs(grid) do
+				for col in pairs(cells) do
+					cells[col] = 0
+				end
+			end
+		end,
+		grid_line = function(_, row, col, cells)
+			local id = 0
+			for _, cell in ipairs(cells) do
+				id = cell[2] or id
+				for _ = 1, cell[3] or 1 do
+					grid[row][col] = id
+					col = col + 1
+				end
+			end
+		end,
+		grid_scroll = function(_, top, bot, left, right, rows)
+			local first, last, step = top, bot - rows - 1, 1
+			if rows < 0 then
+				first, last, step = bot - 1, top - rows, -1
+			end
+			for row = first, last, step do
+				for col = left, right - 1 do
+					grid[row][col] = grid[row + rows][col]
+				end
+			end
+		end,
+		hl_attr_define = function(id, rgb) attrs[id] = rgb end,
+		default_colors_set = function(fg) default_fg = fg end,
+	}
+
+	---Decode the received data: apply redraw events, keep responses.
+	local function pump()
+		while #chunks > 0 do
+			local data, pos = table.remove(chunks, 1), 1
+			while data and pos <= #data do
+				local msg
+				msg, pos = decode(data, pos)
+				if msg == nil then
+					break
+				elseif msg[1] == 2 and msg[2] == "redraw" then
+					for _, event in ipairs(msg[3]) do
+						local handler = handlers[event[1]]
+						for index = 2, handler and #event or 0 do
+							handler(unpack(event[index]))
+						end
+					end
+				elseif msg[1] == 1 then
+					responses[msg[2]] = msg
+				end
+			end
+		end
+	end
+
+	local next_id = 0
+	local function request(method, ...)
+		next_id = next_id + 1
+		local id = next_id
+		proc:write(vim.mpack.encode({ 0, id, method, { ... } }))
+		local done = vim.wait(10000, function()
+			pump()
+			return responses[id] ~= nil
+		end, 5)
+		assert_true(done, "the child Neovim did not answer " .. method)
+		local response = responses[id]
+		responses[id] = nil
+		if response[3] ~= vim.NIL then
+			fail(method .. " failed: " .. vim.inspect(response[3]))
+		end
+		return response[4]
+	end
+
+	request("nvim_ui_attach", width, height, { rgb = true, ext_linegrid = true })
+	return {
+		---Run Lua in the child; `...` is available to the code.
+		lua = function(code, ...) return request("nvim_exec_lua", code, { ... }) end,
+		---Wait until the child sends no data for 100 ms, so its redraws and
+		---scheduled callbacks are done.
+		settle = function()
+			local quiet_since = vim.uv.hrtime()
+			vim.wait(3000, function()
+				if #chunks > 0 then
+					pump()
+					quiet_since = vim.uv.hrtime()
+				end
+				return vim.uv.hrtime() - quiet_since > 100e6
+			end, 10)
+		end,
+		---Foreground color that the screen cell at 0-based `row`, `col` shows.
+		fg = function(row, col)
+			local id = grid[row] and grid[row][col]
+			return id and (attrs[id] or {}).foreground or default_fg
+		end,
+		close = function() proc:kill(9) end,
+	}
+end
+
 ---Configure Chroma with the defaults and a fresh store file.
 local function setup_chroma(opts)
 	local chroma = require("chroma")
