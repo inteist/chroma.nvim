@@ -213,6 +213,50 @@ test("input prompt floats above the picker and gives focus back", function()
 	state:cancel()
 end)
 
+test("input prompt shows its text from the first column with a large 'sidescrolloff'", function()
+	local saved = vim.o.sidescrolloff
+	vim.o.sidescrolloff = 36
+	local ok, err = pcall(function()
+		local default = "rgba(232, 200, 200, 1)"
+		require("chroma.input").prompt({ prompt = "Color value", default = default }, function() end)
+		-- Run the queued Insert-mode start, which puts the cursor after the
+		-- text.  `feed` then ends Insert mode, and the view keeps the scroll
+		-- that Insert mode caused.
+		feed("")
+		local prompt = find_float("chroma_input")
+		assert_eq(prompt.win, vim.api.nvim_get_current_win(), "the prompt should have focus")
+		assert_eq(0, vim.fn.winsaveview().leftcol, "the prompt text must not scroll left")
+		feed("<esc>")
+	end)
+	vim.o.sidescrolloff = saved
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("picker and palette panes do not scroll left with a large 'sidescrolloff'", function()
+	local saved = vim.o.sidescrolloff
+	vim.o.sidescrolloff = 36
+	local ok, err = pcall(function()
+		local chroma = setup_chroma()
+		-- The picker puts the cursor on the active slider, near the line end.
+		local state = chroma.open({ value = "#ff0000" })
+		feed("")
+		assert_eq(0, vim.fn.winsaveview().leftcol, "the picker must not scroll left")
+		state:cancel()
+
+		local palette = chroma.palettes()
+		for _, pane in ipairs({ palette.left, palette.right }) do
+			assert_eq(0, vim.wo[pane.win].sidescrolloff, "palette panes must not keep columns after the cursor")
+		end
+		palette:close()
+	end)
+	vim.o.sidescrolloff = saved
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 test("keys typed after <cr> in the prompt reach the picker", function()
 	local chroma = setup_chroma()
 	local state = chroma.open({ value = "#336699", live_preview = false })

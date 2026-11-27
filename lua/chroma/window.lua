@@ -45,6 +45,16 @@ Window.__index = Window
 
 local next_id = 0
 
+---'sidescrolloff' of every Chroma window and pane.
+---
+---A global 'sidescrolloff' keeps that many columns free after the cursor, up
+---to half the window width.  Chroma windows have a fixed layout, and the
+---cursor often sits near the end of a line (the picker puts it on the active
+---slider, the prompt after its text).  A large global value then scrolls the
+---start of every line out of view, although the content fits the window.
+---With 0 a window scrolls only when the cursor leaves it.
+local SIDESCROLLOFF = 0
+
 local function default_options()
 	return {
 		relative = "editor",
@@ -77,6 +87,7 @@ local function default_options()
 			}, ","),
 			cursorline = false,
 			wrap = false,
+			sidescrolloff = SIDESCROLLOFF,
 		},
 	}
 end
@@ -646,7 +657,7 @@ function Window:open_child(opts)
 	})
 	local child = { win = win, buf = buf }
 	self.children[#self.children + 1] = child
-	self:_apply_window_options(win, opts.wo or {})
+	self:_apply_window_options(win, vim.tbl_extend("force", { sidescrolloff = SIDESCROLLOFF }, opts.wo or {}))
 	vim.api.nvim_create_autocmd("WinClosed", {
 		group = self.augroup,
 		pattern = tostring(win),
